@@ -284,6 +284,7 @@ class Transformer(nn.Module):
 
     def generate(self, idx, max_new_tokens, top_p=None, eos_token_id=None, temperature=1.0):
         """Implementing the inference pass of the transformer"""
+        finished = torch.zeros(idx.shape[0], dtype=torch.bool, device=idx.device)
         for _ in range(max_new_tokens):
             B, T = idx.shape
             # first, we crop the input tokens and select only the last tokens that fit on context size
@@ -305,7 +306,9 @@ class Transformer(nn.Module):
             idx = torch.cat((idx, next_token), dim=-1)
 
             # stop once every sequence in the batch has produced the EOS token
-            if eos_token_id is not None and (next_token == eos_token_id).all():
-                break
+            if eos_token_id is not None:
+                finished |= (next_token.squeeze(-1) == eos_token_id)
+                if finished.all():
+                    break
 
         return idx, loss
