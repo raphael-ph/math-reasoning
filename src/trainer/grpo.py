@@ -198,12 +198,16 @@ class GRPOTrainer(BaseTrainer):
         device_type = self.config.device.split(":")[0]
 
         ids = self.tokenizer.encode(prompt_text).ids
-        # left-truncate so the prompt leaves room for max_new_tokens — mirrors the
-        # direction="left" truncation SFT applies via enable_truncation()
-        max_prompt_len = self.config.context_size - self.config.max_new_tokens
+        # Reserve at least half the context (or max_new_tokens if smaller) for generation
+        # rather than reserving the entire max_new_tokens up front (which would cap prompts
+        # at 256 when context_size=1024, max_new_tokens=768). Give generation whatever
+        # context remains, up to max_new_tokens, so prompt + completion always fits in context_size.
+        min_gen_tokens = min(self.config.max_new_tokens, self.config.context_size // 2)
+        max_prompt_len = self.config.context_size - min_gen_tokens
         if len(ids) > max_prompt_len:
             ids = ids[-max_prompt_len:]
         prompt_len = len(ids)
+        allowed_new_tokens = min(self.config.max_new_tokens, self.config.context_size - prompt_len)
 
         prompt_ids = torch.tensor(ids, dtype=torch.long, device=self.config.device)
         prompt_ids = prompt_ids.unsqueeze(0).repeat(self.config.group_size, 1)  # (G, T_prompt)
@@ -212,7 +216,7 @@ class GRPOTrainer(BaseTrainer):
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
             sequences, _ = self.model.generate(
                 prompt_ids,
-                self.config.max_new_tokens,
+                allowed_new_tokens,
                 top_p=self.config.top_p,
                 eos_token_id=self._eos_token_id,
                 temperature=self.config.temperature,

@@ -74,17 +74,21 @@ def generate_completion(
 ) -> str:
     """One prompt, one completion — no group sampling, this is eval not rollout."""
     ids = tokenizer.encode(prompt_text).ids
-    # left-truncate so the prompt leaves room for max_new_tokens, same as GRPO's rollout
-    max_prompt_len = context_size - max_new_tokens
+    # Reserve at least half the context (or max_new_tokens if smaller) for generation
+    # instead of hard-capping prompts at context_size - max_new_tokens (256), then give
+    # generation whatever context remains up to max_new_tokens.
+    min_gen_tokens = min(max_new_tokens, context_size // 2)
+    max_prompt_len = context_size - min_gen_tokens
     if len(ids) > max_prompt_len:
         ids = ids[-max_prompt_len:]
     prompt_len = len(ids)
+    allowed_new_tokens = min(max_new_tokens, context_size - prompt_len)
 
     prompt_ids = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
     device_type = device.split(":")[0]
     with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
         sequences, _ = model.generate(
-            prompt_ids, max_new_tokens, top_p=top_p, temperature=temperature, eos_token_id=eos_token_id,
+            prompt_ids, allowed_new_tokens, top_p=top_p, temperature=temperature, eos_token_id=eos_token_id,
         )
 
     gen_part = sequences[0, prompt_len:]
