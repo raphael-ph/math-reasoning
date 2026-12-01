@@ -662,3 +662,50 @@ noisy KL term — not comparable to post-fix runs. Re-run logged under a separat
 experiment (`Formalizer_GRPO_v2_dropout_fix`) and checkpoint dir
 (`models/grpo/formalizer_v2`) so the two are never mixed. SFT eval losses were also
 measured with attention dropout on (same SDPA bug); training itself was unaffected.
+
+---
+
+## 2026-11-29 / 2026-12-01 — Rollout speedups (EOS early-stop + KV-cache), prompt-budget fix, and GRPO v4 scaling via gradient accumulation
+
+**Context.** After the dropout fix, GRPO v3 (`Formalizer_GRPO_v3`, 1k steps at `batch_size=2`,
+`lr=1e-6`) ran cleanly (`mean_ratio=1.0`, `clip_fraction=0.0`) but barely moved off the SFT
+starting checkpoint (`mean_kl=0.0075`, `val_reward_mean=1.125`, `val_correct_rate=0.40` on
+10 val prompts). Meanwhile, a 20-row holdout benchmark (`execute_rate=85%`, `accuracy=55%`)
+showed a sharp drop on longer prompts (82% accuracy under 320 chars vs. 22% over 320 chars).
+
+**Fixes & Decisions:**
+
+1. **Per-sequence EOS tracking in `Transformer.generate()` (`src/models/transformer.py`).**
+   The previous early-stop check `(next_token == eos_token_id).all()` only fired if every
+   sequence in a batch emitted EOS on the *exact same step* — practically never for
+   `group_size=8` under sampling, forcing rollouts to run all the way to `max_new_tokens=768`.
+   Replaced with a cumulative `finished` boolean mask across steps.
+
+2. **Dynamic prompt/completion budget (`src/trainer/grpo.py`, `scripts/run_benchmark.py`).**
+   Reserving `max_new_tokens=768` up front hard-capped prompts at `1024 - 768 = 256` tokens,
+   left-truncating longer prompts (including `<|bos|> <|user|>`) even when completions didn't
+   need 768 tokens — whereas SFT only truncates when `prompt + completion > 1025`. Raised the
+   prompt cap to `context_size // 2 = 512` and sized generation dynamically to
+   `min(max_new_tokens, context_size - prompt_len)`.
+
+3. **KV-caching (`KVCache` in `src/models/transformer.py`).**
+   Implemented a lazy, pre-allocated per-`(layer, head)` `KVCache` used by default in
+   `Transformer.generate()` (and wired into `FormalizerInference` / `main.py` with
+   `@torch.no_grad()`). RoPE slices by `start_pos`, keys are cached *after* rotation, SDPA
+   uses `is_causal=(T > 1)` for single-token decode, and `Block.forward` gates gradient
+   checkpointing on `torch.is_grad_enabled() and kv_cache is None` (preserving checkpointing
+   for GRPO's `.eval()` backward pass). Zero parameter/state-dict changes; verified bit-exact
+   greedy equivalence against uncached generation in `tests/test_transformer.py`.
+
+4. **Micro-batch gradient accumulation for GRPO (`micro_batch_size` in `src/trainer/grpo.py`)
+   and v4 run configuration (`scripts/train_grpo.py`).**
+   `batch_size=2` on the 16GB RTX 5070 Ti meant 1k steps saw only 13.3% of one epoch and many
+   steps had low/zero group-advantage variance, while `batch_size=8` OOM'd when stacking 64
+   sequences for `_sequence_logprobs` + `.backward()`. Since rollouts already run one prompt
+   at a time and `grpo_loss` averages per-sequence losses, accumulating weighted micro-batch
+   gradients (`batch_size=8`, `micro_batch_size=2` → 4 micro-batches of 16 sequences) gives
+   the **mathematically exact** `batch_size=8` (64 completions/step) gradient at identical
+   peak VRAM to `batch_size=2` (with less padding waste). Paired with v4 hyperparameters
+   (`Formalizer_GRPO_v4`, `models/grpo/formalizer_v4/`): `max_iters=2_000` (~1.07 full epochs),
+   `learning_rate=3e-6`, `warmup_steps=50`, `num_inner_epochs=2` (activating PPO clipping),
+   `kl_coef=0.02`, `eval_iters=5` (40 val prompts / 320 completions per eval).
