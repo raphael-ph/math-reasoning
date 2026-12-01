@@ -122,4 +122,39 @@ class TestTransformer(unittest.TestCase):
         out, _ = self.model.generate(idx_start, max_new_tokens=10)
         self.assertTrue((out >= 0).all() and (out < VOCAB_SIZE).all())
 
+    def test_kv_cache_matches_uncached_logits(self):
+        """Prefill + single-token cached decode must match a full uncached forward pass."""
+        self.model.eval()
+        seq = torch.randint(0, VOCAB_SIZE, (3, CONTEXT_SIZE))
+        with torch.no_grad():
+            full_logits, _ = self.model(seq)
+
+            cache = KVCache(max_seq_len=CONTEXT_SIZE)
+            prefill_len = 5
+            prefill_logits, _ = self.model(seq[:, :prefill_len], kv_cache=cache)
+            self.assertTrue(torch.allclose(prefill_logits, full_logits[:, :prefill_len, :], atol=1e-5))
+
+            for pos in range(prefill_len, CONTEXT_SIZE):
+                step_logits, _ = self.model(seq[:, pos : pos + 1], kv_cache=cache)
+                self.assertTrue(
+                    torch.allclose(step_logits, full_logits[:, pos : pos + 1, :], atol=1e-5),
+                    f"Logit mismatch at decode position {pos}",
+                )
+
+    def test_kv_cache_generate_matches_uncached(self):
+        """Greedy generate() with KV-cache must produce identical tokens to uncached,
+        both within context_size and when crossing past context_size."""
+        self.model.eval()
+        prompt = torch.randint(0, VOCAB_SIZE, (3, 6))
+        with torch.no_grad():
+            # Within context_size (6 + 8 = 14 <= 16)
+            out_cached, _ = self.model.generate(prompt, max_new_tokens=8, temperature=0, use_cache=True)
+            out_uncached, _ = self.model.generate(prompt, max_new_tokens=8, temperature=0, use_cache=False)
+            self.assertTrue(torch.equal(out_cached, out_uncached))
+
+            # Crossing past context_size (6 + 14 = 20 > 16)
+            out_cached_long, _ = self.model.generate(prompt, max_new_tokens=14, temperature=0, use_cache=True)
+            out_uncached_long, _ = self.model.generate(prompt, max_new_tokens=14, temperature=0, use_cache=False)
+            self.assertTrue(torch.equal(out_cached_long, out_uncached_long))
+
 unittest.main(argv=[""], exit=False, verbosity=2)

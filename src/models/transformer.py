@@ -16,6 +16,44 @@ from .common import MLP
 # setting up device
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+
+class KVCache:
+    """Stores past (K, V) tensors per (layer, head) across autoregressive decode steps.
+
+    Pre-allocates (B, max_seq_len, head_size) buffers lazily on the first update for each
+    head so decode steps write in-place instead of reallocating on every token.
+    """
+    def __init__(self, max_seq_len: int):
+        self.max_seq_len = max_seq_len
+        self._k: dict[tuple[int, int], torch.Tensor] = {}
+        self._v: dict[tuple[int, int], torch.Tensor] = {}
+        self._len: dict[tuple[int, int], int] = {}
+
+    def seq_len(self, layer_idx: int, head_idx: int) -> int:
+        return self._len.get((layer_idx, head_idx), 0)
+
+    def update(
+        self,
+        layer_idx: int,
+        head_idx: int,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (layer_idx, head_idx)
+        B, T_new, H = k_new.shape
+        if key not in self._k:
+            self._k[key] = torch.empty(B, self.max_seq_len, H, dtype=k_new.dtype, device=k_new.device)
+            self._v[key] = torch.empty(B, self.max_seq_len, H, dtype=v_new.dtype, device=v_new.device)
+            self._len[key] = 0
+
+        start = self._len[key]
+        end = start + T_new
+        self._k[key][:, start:end, :] = k_new
+        self._v[key][:, start:end, :] = v_new
+        self._len[key] = end
+        return self._k[key][:, :end, :], self._v[key][:, :end, :]
+
+
 # --- Attention Head ---
 class AttentionHead(nn.Module):
     """Single head of Attention"""
@@ -110,7 +148,7 @@ class AttentionHead(nn.Module):
 
         return q_emb, k_emb
 
-    def forward(self, x):
+    def forward(self, x, kv_cache: KVCache | None = None, layer_idx: int = 0, head_idx: int = 0):
         """Implementation of the forward pass of the Attention Head
         
         This implementation is true to the 'Attention is all you need' paper, following
@@ -126,7 +164,11 @@ class AttentionHead(nn.Module):
         # As per the original paper, authors propose that RoPE is added directly at the attention head:
         # >>> "Since RoPE injects position information by rotation, which keeps the norm of hidden representations unchanged, 
         # >>> we can combine RoPE with linear attention by multiplying the rotation matrix with the outputs of the non-negative functions.""
-        Q, K = self.rope(Q, K, self.cos[:T], self.sin[:T])
+        start_pos = kv_cache.seq_len(layer_idx, head_idx) if kv_cache is not None else 0
+        Q, K = self.rope(Q, K, self.cos[start_pos : start_pos + T], self.sin[start_pos : start_pos + T])
+
+        if kv_cache is not None:
+            K, V = kv_cache.update(layer_idx, head_idx, K, V)
 
         # # Matmul(Q, K) = weights and Scale(weights)
         # # following the paper implementation, after the Matmul, the weights
@@ -151,9 +193,12 @@ class AttentionHead(nn.Module):
         # # Matmul(weights, V)
         # V = self.v(x) # (B, T, C)
         # out = wei @ V # (B, T, T) @ (B, T, C) -> (B, T, C)
+        # During cached decode (T == 1), Q is the single newest token attending to all cached
+        # K/V positions 0..start_pos, so is_causal must be False (PyTorch SDPA aligns causal
+        # masks top-left, which would mask out every key > 0 when T_q == 1 and T_k > 1).
         out = F.scaled_dot_product_attention(
             Q, K, V,
-            is_causal=True,
+            is_causal=(T > 1),
             dropout_p=self.dropout.p if self.training else 0.0
         )
 
@@ -167,7 +212,7 @@ class MultiHeadAttention(nn.Module):
         self.linear = nn.Linear(emb_dim, emb_dim)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x):
+    def forward(self, x, kv_cache: KVCache | None = None, layer_idx: int = 0):
         """Applying the Multi-Head Attention in parallel
         
         The idea is to run the attention mechanism on the input in parallel. With this implementation,
@@ -176,7 +221,10 @@ class MultiHeadAttention(nn.Module):
         >>> "Multi-head attention allows the model to jointly attend to information from different representation
         >>> subspaces at different positions. With a single attention head, averaging inhibits this."
         """
-        out = torch.cat([h(x) for h in self.heads], dim=-1) # concatenate on the last dim, Channels
+        out = torch.cat(
+            [h(x, kv_cache=kv_cache, layer_idx=layer_idx, head_idx=i) for i, h in enumerate(self.heads)],
+            dim=-1,
+        ) # concatenate on the last dim, Channels
         # applying the linear projection, as stated by the authors
         out = self.linear(out)
         out = self.dropout(out)
@@ -202,14 +250,20 @@ class Block(nn.Module):
         self.layer_norm1 = nn.LayerNorm(emb_dim)
         self.layer_norm2 = nn.LayerNorm(emb_dim)
     
-    def forward(self, x):
-        # adding the skip connections
-        x = x + torch.utils.checkpoint.checkpoint(
-            self.self_attention, self.layer_norm1(x), use_reentrant=False
-        )
-        x = x + torch.utils.checkpoint.checkpoint(
-            self.ffwd, self.layer_norm2(x), use_reentrant=False
-        )
+    def forward(self, x, kv_cache: KVCache | None = None, layer_idx: int = 0):
+        # Use gradient checkpointing whenever grads are enabled (including GRPO's eval-mode
+        # backward pass) and no KV-cache is active; skip it during inference/generation.
+        if torch.is_grad_enabled() and kv_cache is None:
+            # adding the skip connections
+            x = x + torch.utils.checkpoint.checkpoint(
+                self.self_attention, self.layer_norm1(x), use_reentrant=False
+            )
+            x = x + torch.utils.checkpoint.checkpoint(
+                self.ffwd, self.layer_norm2(x), use_reentrant=False
+            )
+        else:
+            x = x + self.self_attention(self.layer_norm1(x), kv_cache=kv_cache, layer_idx=layer_idx)
+            x = x + self.ffwd(self.layer_norm2(x))
 
         return x
 
@@ -225,7 +279,7 @@ class Transformer(nn.Module):
         self.layer_norm = nn.LayerNorm(emb_dim)
         self.linear = nn.Linear(emb_dim, vocab_size)
     
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, kv_cache: KVCache | None = None):
         """Implementing the forward pass on the Transformer"""
         # the input to the transformer are the tokens, shaped (B, T), where B is the
         # batch size and T the temporal component (context window). As per the paper,
@@ -248,7 +302,8 @@ class Transformer(nn.Module):
         # positional_encoding = self.pos_encoding(torch.arange(T, device=DEVICE)) # (B, T) -> (B, T, C) adds embeddings for the position
         # x = token_embeddings + positional_encoding
         x = token_embeddings
-        x = self.blocks(x)
+        for layer_idx, block in enumerate(self.blocks):
+            x = block(x, kv_cache=kv_cache, layer_idx=layer_idx)
         x = self.layer_norm(x)
         logits = self.linear(x) # (B, T, C) -> (B, T, vocab_size)
         
@@ -282,15 +337,28 @@ class Transformer(nn.Module):
         probs = probs / probs.sum(dim=-1, keepdim=True)
         return probs
 
-    def generate(self, idx, max_new_tokens, top_p=None, eos_token_id=None, temperature=1.0):
+    def generate(self, idx, max_new_tokens, top_p=None, eos_token_id=None, temperature=1.0, use_cache=True):
         """Implementing the inference pass of the transformer"""
         finished = torch.zeros(idx.shape[0], dtype=torch.bool, device=idx.device)
-        for _ in range(max_new_tokens):
-            B, T = idx.shape
-            # first, we crop the input tokens and select only the last tokens that fit on context size
-            idx_context = idx[:, -self.context_size:]
-            # do a forward pass
-            logits, loss = self.forward(idx_context) # (B, T, C)
+        loss = None
+        kv_cache = None
+        if use_cache:
+            max_cache_len = min(idx.shape[1] + max_new_tokens, self.context_size)
+            kv_cache = KVCache(max_seq_len=max_cache_len)
+
+        for step in range(max_new_tokens):
+            if kv_cache is not None and kv_cache.seq_len(0, 0) < self.context_size:
+                # Step 0 (prefill): feed prompt (cropped to context_size).
+                # Subsequent steps (decode): feed only the single newly generated token.
+                idx_input = idx[:, -self.context_size:] if step == 0 else idx[:, -1:]
+                logits, loss = self.forward(idx_input, kv_cache=kv_cache)
+            else:
+                # Uncached path (use_cache=False, or sequence grew past context_size
+                # and needs the sliding window — drop cache so we stay exact).
+                kv_cache = None
+                idx_context = idx[:, -self.context_size:]
+                logits, loss = self.forward(idx_context)
+
             # focus only on last time step
             logits = logits[:, -1, :] # (B, C)
             # softmax and sampling
