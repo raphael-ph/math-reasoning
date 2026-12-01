@@ -33,6 +33,7 @@ class GenerationConfig(BaseModel):
     max_output_tokens: int = Field(default=CONTEXT_SIZE, description="Max number of tokens to generate")
     top_p: Optional[float] = Field(default=None, description="Nucleus sampling threshold; None disables top-p filtering")
     temperature: float = Field(default=1.0, description="Sampling temperature; 0 selects greedy decoding")
+    use_cache: bool = Field(default=True, description="Whether to use KV-caching during autoregressive generation")
 
 class FormalizerInference(InferenceEngine):
     tokenizer: Tokenizer = Field(default=tokenizer, description="Model Tokenizer")
@@ -47,6 +48,7 @@ class FormalizerInference(InferenceEngine):
         self.model.eval()
         self.eos_token_id = self.tokenizer.token_to_id(EOS_TOKEN)
 
+    @torch.no_grad()
     def run(self, text: str):
         """Run the inference engine to generate text"""
         # tokenize text
@@ -62,6 +64,7 @@ class FormalizerInference(InferenceEngine):
             top_p=self.generation_config.top_p,
             temperature=self.generation_config.temperature,
             eos_token_id=self.eos_token_id,
+            use_cache=self.generation_config.use_cache,
         )
         out = out.squeeze(0).tolist()
         _logger.debug("Output tokens:")

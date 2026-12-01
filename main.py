@@ -30,7 +30,7 @@ def build_model() -> Transformer:
                 n_layers=n_layer
             )
 
-generation_config = GenerationConfig(top_p=0.9, temperature=0.8)
+generation_config = GenerationConfig(top_p=0.9, temperature=0.8, use_cache=True)
 
 base_formalizer = FormalizerInference(model_path=BASE_MODEL_PATH, model=build_model(), generation_config=generation_config)
 sft_formalizer_2 = FormalizerInference(model_path=SFT_MODEL_PATH_2, model=build_model(), generation_config=generation_config)
