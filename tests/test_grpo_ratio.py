@@ -42,6 +42,32 @@ class TestPolicyRatio(unittest.TestCase):
             b = _logprobs(self.model, self.seqs)
         self.assertFalse(torch.allclose(a, b, atol=1e-4))
 
+    def test_microbatch_grad_accum_matches_full_batch(self):
+        """Weighted gradient accumulation over micro-batches must match a single full-batch backward."""
+        self.model.eval()
+        adv = torch.randn(4)
+        with torch.no_grad():
+            old = _logprobs(self.model, self.seqs)
+            ref = old - 0.05
+
+        # Full batch backward
+        self.model.zero_grad(set_to_none=True)
+        new_full = _logprobs(self.model, self.seqs)
+        loss_full, _ = grpo_math.grpo_loss(old, new_full, ref, adv, self.mask, clip_epsilon=0.2, kl_coef=0.02)
+        loss_full.backward()
+        full_grads = [p.grad.clone() for p in self.model.parameters()]
+
+        # Micro-batch (2 + 2) weighted gradient accumulation
+        self.model.zero_grad(set_to_none=True)
+        for start in (0, 2):
+            sl = slice(start, start + 2)
+            new_mb = _logprobs(self.model, self.seqs[sl])
+            loss_mb, _ = grpo_math.grpo_loss(old[sl], new_mb, ref[sl], adv[sl], self.mask[sl], clip_epsilon=0.2, kl_coef=0.02)
+            (loss_mb * 0.5).backward()
+
+        for g_full, p in zip(full_grads, self.model.parameters()):
+            self.assertTrue(torch.allclose(g_full, p.grad, atol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()

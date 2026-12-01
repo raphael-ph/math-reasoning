@@ -46,21 +46,21 @@ config = GRPOConfig(
     n_embeddings=912,
     n_heads=12,
     n_layer=12,
-    # 15k prompts in grpo_train at batch_size=2 -> 7,500 steps is 1 full epoch.
-    # Now feasible with KVCache + per-sequence EOS early stopping.
-    max_iters=7_500,
-    # 20 * batch_size(2) = 40 val prompts (320 completions) per eval for a less noisy val curve
-    eval_iters=20,
-    eval_interval=250,
-    checkpoint_interval=500,
-    # Cut from 4 after a CUDA OOM on a 16GB card — batch_size (prompts/step) is the
-    # cheaper thing to shrink vs. group_size: it only means fewer distinct prompts per
-    # step (recoverable with more steps), not a noisier per-prompt advantage estimate.
-    batch_size=2,
+    # 15k prompts in grpo_train at effective batch_size=8 -> 1,875 steps is 1 full epoch.
+    # 2,000 steps covers ~1.07 epochs; feasible now with KVCache + per-sequence EOS early stop.
+    max_iters=2_000,
+    # 5 * batch_size(8) = 40 val prompts (320 completions) per eval
+    eval_iters=5,
+    eval_interval=100,
+    checkpoint_interval=250,
+    # Effective batch of 8 prompts (64 completions) per optimizer step, accumulated over
+    # 4 micro-batches of 2 prompts so peak VRAM stays identical to batch_size=2 on 16GB.
+    batch_size=8,
+    micro_batch_size=2,
     # Raised from 1e-6 (which yielded mean_kl=0.0075 after 1k steps on this ~120M model,
     # barely moving off SFT) to 3e-6 with a slightly looser KL penalty (0.02).
     learning_rate=3e-6,
-    warmup_steps=100,
+    warmup_steps=50,
     device="cuda",
     final_model_path=FINAL_MODEL_PATH,
     # GRPO-specific

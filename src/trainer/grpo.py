@@ -55,6 +55,7 @@ class GRPOConfig(BaseTrainerConfig):
     kl_coef: float = Field(default=0.04, description="Weight (beta) of the KL penalty against the reference model")
     clip_epsilon: float = Field(default=0.2, description="PPO-style clip range for the policy ratio")
     num_inner_epochs: int = Field(default=1, description="Number of gradient updates reusing the same rollout batch (mu)")
+    micro_batch_size: Optional[int] = Field(default=None, description="Prompts per forward/backward micro-batch for gradient accumulation; defaults to batch_size (no accumulation)")
     experiment_name: str = Field(default="Formalizer_GRPO", description="MLflow experiment this run is logged under")
     advantage_eps: float = Field(default=1e-4, description="Added to the group reward std to avoid divide-by-zero when a group's rewards are identical")
 
@@ -375,29 +376,50 @@ class GRPOTrainer(BaseTrainer):
                 rollouts = [self._rollout_one_prompt(prompt, metadata) for prompt, metadata in prompt_batch]
 
                 rewards = torch.stack([r.rewards for r in rollouts], dim=0)  # (B, G)
-                advantages = grpo_math.group_advantages(rewards, eps=self.config.advantage_eps).reshape(-1)  # (B*G,)
+                advantages = grpo_math.group_advantages(rewards, eps=self.config.advantage_eps)  # (B, G)
 
-                sequences_batch, completion_mask_batch = self._pad_and_stack(rollouts)
-                target_mask = completion_mask_batch[:, 1:]
+                micro_bs = self.config.micro_batch_size or self.config.batch_size
+                total_prompts = len(rollouts)
 
                 # eval mode (dropout off) so old/new/ref log-probs come from the same
-                # deterministic forward pass — otherwise exp(new - old) is pure dropout noise
+                # deterministic forward pass — otherwise exp(new - old) is pure dropout noise.
+                # Process in micro-batches of micro_bs prompts so peak VRAM stays bounded by
+                # micro_bs while gradients accumulate to the exact full batch_size mean.
                 self.model.eval()
+                micro_batches = []
                 with torch.no_grad():
-                    old_logprobs = self._sequence_logprobs(self.model, sequences_batch)
-                    ref_logprobs = self._sequence_logprobs(self.ref_model, sequences_batch)
+                    for start in range(0, total_prompts, micro_bs):
+                        mb_rollouts = rollouts[start : start + micro_bs]
+                        mb_adv = advantages[start : start + micro_bs].reshape(-1)
+                        mb_seqs, mb_mask = self._pad_and_stack(mb_rollouts)
+                        mb_target_mask = mb_mask[:, 1:]
+                        mb_old = self._sequence_logprobs(self.model, mb_seqs)
+                        mb_ref = self._sequence_logprobs(self.ref_model, mb_seqs)
+                        micro_batches.append((len(mb_rollouts), mb_seqs, mb_target_mask, mb_adv, mb_old, mb_ref))
 
                 last_metrics = {}
+                step_loss = 0.0
                 for _ in range(self.config.num_inner_epochs):
-                    new_logprobs = self._sequence_logprobs(self.model, sequences_batch)
-                    loss, last_metrics = grpo_math.grpo_loss(
-                        old_logprobs, new_logprobs, ref_logprobs, advantages, target_mask,
-                        clip_epsilon=self.config.clip_epsilon, kl_coef=self.config.kl_coef,
-                    )
                     optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
+                    step_loss = 0.0
+                    accum_metrics = {"mean_kl": 0.0, "clip_fraction": 0.0, "mean_ratio": 0.0}
+
+                    for n_prompts, mb_seqs, mb_target_mask, mb_adv, mb_old, mb_ref in micro_batches:
+                        weight = n_prompts / total_prompts
+                        mb_new = self._sequence_logprobs(self.model, mb_seqs)
+                        mb_loss, mb_metrics = grpo_math.grpo_loss(
+                            mb_old, mb_new, mb_ref, mb_adv, mb_target_mask,
+                            clip_epsilon=self.config.clip_epsilon, kl_coef=self.config.kl_coef,
+                        )
+                        (mb_loss * weight).backward()
+
+                        step_loss += mb_loss.item() * weight
+                        for k in accum_metrics:
+                            accum_metrics[k] += mb_metrics[k] * weight
+
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                     optimizer.step()
+                    last_metrics = accum_metrics
                 lr_scheduler.step()
 
                 mean_reward = rewards.mean().item()
@@ -419,7 +441,7 @@ class GRPOTrainer(BaseTrainer):
 
                     _logger.info(
                         f"Step {i}/{self.config.max_iters} | "
-                        f"Loss: {loss.item():.4f} | "
+                        f"Loss: {step_loss:.4f} | "
                         f"Train reward: {mean_reward:.4f} | "
                         f"Val reward: {eval_metrics['val_reward_mean']:.4f} | "
                         f"KL: {last_metrics['mean_kl']:.4f} | "
@@ -428,7 +450,7 @@ class GRPOTrainer(BaseTrainer):
 
                     step_metrics = {
                         "learning_rate": optimizer.param_groups[0]['lr'],
-                        "loss": loss.item(),
+                        "loss": step_loss,
                         "train_reward_mean": mean_reward,
                         "val_reward_mean": eval_metrics["val_reward_mean"],
                         "val_reward_std": eval_metrics["val_reward_std"],
