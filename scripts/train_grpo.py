@@ -21,7 +21,7 @@ from src.utils.logger import get_logger
 TOKENIZER_PATH = "data/vocab/tokenizer_vocab.json"
 VOCAB_METADATA_PATH = "data/corpus/metadata.json"
 CORPUS_PATH = "data/posttraining/metamath_sympy"
-FINAL_MODEL_PATH = "models/grpo/formalizer_v3/final_model.pt"
+FINAL_MODEL_PATH = "models/grpo/formalizer_v4/final_model.pt"
 # Not best_model.pt: SFT was deliberately trained to overfit (see TODO.md / scripts/train_sft.py,
 # 12k steps "to force overfit", following the InstructGPT paper's finding that the
 # lowest-val-loss checkpoint underperforms a later, overfit one for downstream RL).
@@ -46,39 +46,41 @@ config = GRPOConfig(
     n_embeddings=912,
     n_heads=12,
     n_layer=12,
-    # GRPO rollouts (a generate() call per prompt, group_size times) are far more
-    # expensive per step than SFT's teacher-forced batches, hence far fewer steps,
-    # a much smaller batch_size (prompts/step), and a smaller LR than SFT's 3e-5 —
-    # this is fine-tuning an already-fine-tuned model, not training from scratch.
-    max_iters=1_000,
-    eval_iters=5,
-    eval_interval=50,
-    checkpoint_interval=100,
+    # 15k prompts in grpo_train at batch_size=2 -> 7,500 steps is 1 full epoch.
+    # Now feasible with KVCache + per-sequence EOS early stopping.
+    max_iters=7_500,
+    # 20 * batch_size(2) = 40 val prompts (320 completions) per eval for a less noisy val curve
+    eval_iters=20,
+    eval_interval=250,
+    checkpoint_interval=500,
     # Cut from 4 after a CUDA OOM on a 16GB card — batch_size (prompts/step) is the
     # cheaper thing to shrink vs. group_size: it only means fewer distinct prompts per
     # step (recoverable with more steps), not a noisier per-prompt advantage estimate.
     batch_size=2,
-    # DeepSeekMath's own GRPO actor LR (1e-6) — no empirical basis of our own yet to
-    # deviate from it, and erring conservative matters more here than for SFT: a bad
-    # policy update compounds across the KL penalty and future rollouts.
-    learning_rate=1e-6,
-    warmup_steps=20,
+    # Raised from 1e-6 (which yielded mean_kl=0.0075 after 1k steps on this ~120M model,
+    # barely moving off SFT) to 3e-6 with a slightly looser KL penalty (0.02).
+    learning_rate=3e-6,
+    warmup_steps=100,
     device="cuda",
     final_model_path=FINAL_MODEL_PATH,
     # GRPO-specific
     group_size=8,
+    # 2 inner epochs per rollout batch: doubles gradient updates per rollout (same peak VRAM)
+    # and activates PPO ratio clipping on the second pass.
+    num_inner_epochs=2,
+    kl_coef=0.02,
     # Measured directly against the scraped corpus (metamath_sympy_shard_0000.parquet):
     # completion token lengths are median=346, p95=647, max=1094 — a 256-token budget
     # would truncate 78% of completions before they ever reach print()/EOS, making
     # nearly every reward 0 for running out of tokens rather than for being wrong.
-    # 768 leaves only ~1.8% truncated, at the cost of capping the prompt side at 256
-    # tokens (context_size 1024 - 768) — comfortably above the prompt's own p95 (226).
+    # 768 leaves only ~1.8% truncated; GRPOTrainer dynamically caps prompts at 512 and
+    # gives generation min(768, context_size - prompt_len).
     max_new_tokens=768,
     top_p=0.9,
     temperature=0.8,
-    # separate experiment so v3 (EOS early-stop + dynamic prompt budget fixes)
-    # doesn't overwrite or mix with v2 ("Formalizer_GRPO_v2_dropout_fix")
-    experiment_name="Formalizer_GRPO_v3",
+    # separate experiment so v4 (KVCache + 1-epoch 7.5k steps + lr=3e-6 + mu=2 + kl=0.02)
+    # doesn't overwrite or mix with v3 ("Formalizer_GRPO_v3")
+    experiment_name="Formalizer_GRPO_v4",
 )
 
 train_ds = GRPOPromptDataset(corpus_path=CORPUS_PATH, split="train")
