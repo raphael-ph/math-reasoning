@@ -9,8 +9,10 @@
 # wall-clock timeout and a builtins/import allowlist). Never point this at code from an
 # adversarial or otherwise untrusted source.
 
+import ast
 import builtins
 import contextlib
+import copy
 import io
 import math
 import signal
@@ -20,6 +22,7 @@ from typing import Any, Dict, Optional
 import sympy
 
 EXEC_TIMEOUT_SECONDS = 5
+PERTURB_TIMEOUT_SECONDS = 2
 REL_TOL = 1e-4
 ABS_TOL = 1e-6
 
@@ -111,12 +114,205 @@ def _parse_last_number(stdout: str) -> Optional[float]:
         return None
 
 
+# Trivial wrapper calls that only cast/wrap a value without performing math — we trace
+# through their arguments so `int(10)` or `sp.Integer(10)` can't bypass the literal check,
+# while `int(expr.subs(...))` still passes.
+_WRAPPER_CALL_NAMES = frozenset({
+    "int", "float", "str", "round", "abs",
+    "Integer", "Float", "Rational", "Number", "N", "sympify",
+})
+
+
+def _call_name(node: ast.Call) -> Optional[str]:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return None
+
+
+def _collect_assignments(tree: ast.Module) -> Dict[str, ast.AST]:
+    """Maps each top-level assigned variable name to its last assigned AST expression."""
+    assigns: Dict[str, ast.AST] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        if isinstance(target, ast.Name):
+            assigns[target.id] = stmt.value
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(stmt.value, (ast.Tuple, ast.List)) and len(target.elts) == len(stmt.value.elts):
+                for elt, val in zip(target.elts, stmt.value.elts):
+                    if isinstance(elt, ast.Name):
+                        assigns[elt.id] = val
+            else:
+                for elt in target.elts:
+                    if isinstance(elt, ast.Name):
+                        assigns[elt.id] = stmt.value
+    return assigns
+
+
+def _traces_to_operation(node: ast.AST, assigns: Dict[str, ast.AST], visited: set[str]) -> bool:
+    """Returns True iff `node` is produced by at least one real computation/operation,
+    rather than a numeric literal or a chain of plain variable aliases to a literal."""
+    if isinstance(node, ast.Constant):
+        return False
+    if isinstance(node, ast.UnaryOp):
+        return _traces_to_operation(node.operand, assigns, visited)
+    if isinstance(node, ast.Name):
+        if node.id in visited or node.id not in assigns:
+            return False
+        visited.add(node.id)
+        return _traces_to_operation(assigns[node.id], assigns, visited)
+    if isinstance(node, ast.Subscript):
+        return _traces_to_operation(node.value, assigns, visited)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return any(_traces_to_operation(elt, assigns, set(visited)) for elt in node.elts)
+    if isinstance(node, ast.Call):
+        name = _call_name(node)
+        if name in _WRAPPER_CALL_NAMES:
+            return any(_traces_to_operation(arg, assigns, set(visited)) for arg in node.args)
+        return True
+    if isinstance(node, (ast.BinOp, ast.BoolOp, ast.Compare, ast.IfExp, ast.ListComp, ast.GeneratorExp)):
+        return True
+    return False
+
+
+def is_computed_answer(code: str) -> bool:
+    """AST verifier: checks that the final `print(...)` outputs a value derived from at
+    least one operation (e.g. arithmetic, `.subs()`, `sp.solve()`), not a hardcoded literal
+    or a variable aliased to a literal (e.g. `answer = 10; print(answer)`).
+    """
+    try:
+        tree = ast.parse(code.strip())
+    except SyntaxError:
+        return False
+
+    last_print_arg: Optional[ast.AST] = None
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "print"
+            and node.args
+        ):
+            last_print_arg = node.args[0]
+
+    if last_print_arg is None:
+        return False
+
+    assigns = _collect_assignments(tree)
+    return _traces_to_operation(last_print_arg, assigns, visited=set())
+
+
+# Distinct prime offsets for metamorphic input perturbation so linear combinations like
+# (a - b) don't accidentally cancel out when multiple inputs are shifted together.
+_PERTURB_DELTAS = (1, 3, 7, 13, 19, 29, 37, 47, 59, 71)
+
+
+class _NumericPerturber(ast.NodeTransformer):
+    """Shifts numeric literals in non-exponent, non-subscript-index AST positions."""
+
+    def __init__(self):
+        self.count = 0
+
+    def visit_BinOp(self, node: ast.BinOp):
+        node.left = self.visit(node.left)
+        # Don't perturb exponents (e.g. x**2 -> x**3 alters equation degree)
+        if not isinstance(node.op, ast.Pow):
+            node.right = self.visit(node.right)
+        return node
+
+    def visit_Subscript(self, node: ast.Subscript):
+        # Perturb the container if applicable, never the index (e.g. solution[0])
+        node.value = self.visit(node.value)
+        return node
+
+    def visit_Constant(self, node: ast.Constant):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            delta = _PERTURB_DELTAS[self.count % len(_PERTURB_DELTAS)]
+            self.count += 1
+            return ast.BinOp(
+                left=node,
+                op=ast.Add(),
+                right=ast.Constant(value=delta),
+            )
+        return node
+
+
+def is_input_dependent(code: str, orig_predicted: float) -> bool:
+    """Metamorphic / interventional faithfulness check: perturbs numeric input literals
+    in all statements except the final `print(...)` and the final assignment to the printed
+    variable, then re-executes once.
+
+    Catches disguised hardcoding that bypasses the AST check (e.g. `answer = 10 + 0`,
+    `answer = 10 + 0 * x_val`, `answer = sp.simplify(10)`): a faithful formalization's
+    output changes when its numeric inputs are perturbed, while a hardcoded answer stays
+    invariant.
+    """
+    try:
+        tree = ast.parse(code.strip())
+    except SyntaxError:
+        return False
+
+    print_stmt_idx: Optional[int] = None
+    printed_name: Optional[str] = None
+    for idx, stmt in enumerate(tree.body):
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "print"
+                and node.args
+            ):
+                print_stmt_idx = idx
+                printed_name = node.args[0].id if isinstance(node.args[0], ast.Name) else None
+
+    printed_assign_idx: Optional[int] = None
+    if printed_name is not None:
+        for idx, stmt in enumerate(tree.body):
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == printed_name
+            ):
+                printed_assign_idx = idx
+
+    perturbed_tree = copy.deepcopy(tree)
+    perturber = _NumericPerturber()
+    for idx, stmt in enumerate(perturbed_tree.body):
+        if idx == print_stmt_idx or idx == printed_assign_idx:
+            continue
+        perturbed_tree.body[idx] = perturber.visit(stmt)
+
+    if perturber.count == 0:
+        return False
+
+    ast.fix_missing_locations(perturbed_tree)
+    perturbed_code = ast.unparse(perturbed_tree)
+
+    res = run_sympy_completion(perturbed_code, timeout=PERTURB_TIMEOUT_SECONDS)
+    if not res.ran:
+        # Perturbing inputs triggered a domain/runtime error (e.g. empty sp.solve()) —
+        # still proves the computation depended on the perturbed inputs.
+        return True
+
+    new_pred = _parse_last_number(res.stdout)
+    if new_pred is None:
+        return True
+
+    return not math.isclose(new_pred, orig_predicted, rel_tol=REL_TOL, abs_tol=ABS_TOL)
+
+
 @dataclass
 class ScoredCompletion:
     """Everything worth knowing about why a completion scored the way it did — the
     full diagnostic trail behind a single reward value."""
     completion_text: str
     executes: bool
+    computed: bool
+    faithful: Optional[bool]  # None if not checked (crashed/failed AST/wrong answer); True/False when verified
     correct: bool
     error: Optional[str]
     stdout: str
@@ -126,24 +322,37 @@ class ScoredCompletion:
 
 
 def _score_completion(completion_text: str, metadata: Dict[str, Any]) -> ScoredCompletion:
-    """Executes the completion once and derives everything downstream from that one run:
-    DeepSeek-R1-style summed reward (0.0 doesn't run, 1.0 runs but wrong, 2.0 runs and
-    correct) plus the full diagnostic trail for callers that want it."""
+    """Executes the completion and scores it with anti-reward-hacking checks:
+      - 0.0: doesn't run, prints a hardcoded literal/alias (`computed=False`), or matches
+             the expected answer while remaining invariant to input perturbation (`faithful=False`)
+      - 1.0: runs with a computed answer, but numerically wrong
+      - 2.0: runs with a computed, input-dependent answer matching `metadata["code_output"]`
+    """
     result = run_sympy_completion(completion_text)
     expected = float(metadata["code_output"])
+    computed = is_computed_answer(completion_text) if result.ran else False
 
     predicted = None
+    faithful: Optional[bool] = None
     correct = False
     if result.ran:
         predicted = _parse_last_number(result.stdout)
-        if predicted is not None:
-            correct = math.isclose(predicted, expected, rel_tol=REL_TOL, abs_tol=ABS_TOL)
+        if predicted is not None and computed:
+            matches = math.isclose(predicted, expected, rel_tol=REL_TOL, abs_tol=ABS_TOL)
+            if matches:
+                faithful = is_input_dependent(completion_text, predicted)
+                correct = faithful
 
-    reward = (1.0 if result.ran else 0.0) + (1.0 if correct else 0.0)
+    if not result.ran or not computed or faithful is False:
+        reward = 0.0
+    else:
+        reward = 1.0 + (1.0 if correct else 0.0)
 
     return ScoredCompletion(
         completion_text=completion_text,
         executes=result.ran,
+        computed=computed,
+        faithful=faithful,
         correct=correct,
         error=result.error,
         stdout=result.stdout,
