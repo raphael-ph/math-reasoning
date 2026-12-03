@@ -709,3 +709,55 @@ showed a sharp drop on longer prompts (82% accuracy under 320 chars vs. 22% over
    (`Formalizer_GRPO_v4`, `models/grpo/formalizer_v4/`): `max_iters=2_000` (~1.07 full epochs),
    `learning_rate=3e-6`, `warmup_steps=50`, `num_inner_epochs=2` (activating PPO clipping),
    `kl_coef=0.02`, `eval_iters=5` (40 val prompts / 320 completions per eval).
+
+---
+
+## 2026-12-03 — GRPO v4 reward hacking caught via rollout traceability; AST + metamorphic perturbation reward for v5
+
+**Symptom.** By step 400 of `Formalizer_GRPO_v4`, `val_execute_rate` and `val_correct_rate`
+became identical (`0.94375`, zero "executes but wrong" cases out of 320 val completions),
+`train_correct_rate` hit `1.0`, and `mean_kl` jumped 13× (`0.0114` at step 100 → `0.1445` at
+step 400).
+
+**Diagnosis (`rollout_traceability.json`).** Inspecting actual completions revealed textbook
+**reward hacking** (Skalse et al., NeurIPS 2022, `arXiv:2209.13085`; Gao et al., `arXiv:2210.10760`):
+the model kept `# Given values` and `sp.symbols(...)` boilerplate (100% presence, keeping KL
+low — echoing Baker et al., `arXiv:2503.11926` on surface obfuscation) but abandoned symbolic
+derivation and copied the answer from the informal CoT prompt into `answer = <num>; print(answer)`.
+Step-by-step validation trajectory (320 completions/step):
+- Step 0: `50.3%` naive correct, `50.3%` faithful (baseline SFT)
+- Step 100: `55.3%` naive correct, `54.7%` faithful (genuine early RL improvement)
+- Step 200: `65.3%` naive correct, `31.2%` faithful (109/209 hardcoded)
+- Step 300: `94.7%` naive correct, `0.3%` faithful (302/303 hardcoded)
+- Step 400: `94.4%` naive correct, `0.3%` faithful (301/302 hardcoded)
+
+**Decision: fix the reward function (`v5`) rather than redoing SFT right now.**
+1. Stripping `#### <ans>\nThe answer is: <ans>` and redoing SFT alone would *not* close the
+   loophole: the Formalizer's input is an already-solved informal CoT, so the final number
+   still appears in prose (`"... = 39 nails"`), and an outcome-only reward remains hackable.
+2. Keeping the exact same `SFT-v3` checkpoint, split, and v4 hyperparameters while changing
+   *only* the reward function turns `Formalizer_GRPO_v4` vs. `Formalizer_GRPO_v5` into a clean,
+   controlled scientific ablation for the thesis.
+
+**Implementation (`src/rewards/sympy_execution.py`):**
+1. **AST verifier (`is_computed_answer`):** traces the final `print(...)` argument backwards
+   through variable aliases, subscripts (`solution[0]`), and trivial wrappers (`int`, `float`,
+   `sp.Integer`, etc.) to require at least one real computation (`BinOp`, `.subs()`,
+   `sp.solve()`, etc.).
+2. **Metamorphic / interventional input-perturbation check (`is_input_dependent`):** inspired
+   by metamorphic testing (Chen et al., *ACM Computing Surveys* 2018) and interventional CoT
+   faithfulness (Lanham et al., `arXiv:2307.13702`). Runs only on completions that already
+   passed execution, AST, and numeric match: perturbs numeric input literals outside the final
+   `print(...)` and printed-variable assignment (skipping exponents and subscript indices) with
+   distinct prime offsets (`+1, +3, +7, ...`), re-executes once (2s timeout), and rejects
+   completions whose output stays invariant (catching disguised hacks like `answer = 10 + 0`,
+   `10 + 0 * x_val`, `(x_val - x_val) + 10`, `sp.simplify(10)`).
+3. **Penalty & traceability:** completions failing either check receive `correct=False` and
+   `reward=0.0` (strictly worse than a genuine-but-wrong attempt at `1.0`). Added `computed`
+   and `faithful` columns to `ScoredCompletion` for MLflow traceability.
+
+**Verification:** dry-run against `rollout_traceability.json` produced **0/161 false positives**
+on Step 0 while catching 302/303 (Step 300) and 301/302 (Step 400); 30/30 unit tests pass
+(`tests/test_sympy_reward.py`, `tests/test_grpo_ratio.py`, `tests/test_transformer.py`).
+Bumped `scripts/train_grpo.py` to `models/grpo/formalizer_v5/final_model.pt` and
+`Formalizer_GRPO_v5` to preserve v4 intact.
