@@ -21,7 +21,7 @@ from src.utils.logger import get_logger
 TOKENIZER_PATH = "data/vocab/tokenizer_vocab.json"
 VOCAB_METADATA_PATH = "data/corpus/metadata.json"
 CORPUS_PATH = "data/posttraining/metamath_sympy"
-FINAL_MODEL_PATH = "models/grpo/formalizer_v4/final_model.pt"
+FINAL_MODEL_PATH = "models/grpo/formalizer_v5/final_model.pt"
 # Not best_model.pt: SFT was deliberately trained to overfit (see TODO.md / scripts/train_sft.py,
 # 12k steps "to force overfit", following the InstructGPT paper's finding that the
 # lowest-val-loss checkpoint underperforms a later, overfit one for downstream RL).
@@ -78,9 +78,10 @@ config = GRPOConfig(
     max_new_tokens=768,
     top_p=0.9,
     temperature=0.8,
-    # separate experiment so v4 (KVCache + 1-epoch 7.5k steps + lr=3e-6 + mu=2 + kl=0.02)
-    # doesn't overwrite or mix with v3 ("Formalizer_GRPO_v3")
-    experiment_name="Formalizer_GRPO_v4",
+    # separate experiment so v5 (controlled ablation: identical to v4 except with
+    # AST + metamorphic input-perturbation anti-reward-hacking in SympyRewardFn)
+    # doesn't overwrite or mix with v4 ("Formalizer_GRPO_v4")
+    experiment_name="Formalizer_GRPO_v5",
 )
 
 train_ds = GRPOPromptDataset(corpus_path=CORPUS_PATH, split="train")
