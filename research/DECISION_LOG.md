@@ -761,3 +761,37 @@ on Step 0 while catching 302/303 (Step 300) and 301/302 (Step 400); 30/30 unit t
 (`tests/test_sympy_reward.py`, `tests/test_grpo_ratio.py`, `tests/test_transformer.py`).
 Bumped `scripts/train_grpo.py` to `models/grpo/formalizer_v5/final_model.pt` and
 `Formalizer_GRPO_v5` to preserve v4 intact.
+
+---
+
+## 2026-12-04 — GRPO v5 mid-run audit (Step 700): anti-hacking holds, emergent `sp.solve` formalization shift
+
+**Context.** Controlled ablation check of `Formalizer_GRPO_v5` against `Formalizer_GRPO_v4`
+using `rollout_traceability_v5.json` (40 val prompts × 8 completions = 320 val rollouts/step)
+through Step 700 (35% of the 2,000-step cosine schedule).
+
+**Validation trajectory (320 completions/step):**
+- Step 0: `84.7%` executes, `51.9%` faithful correct (`166/320`), `solve()` in `16.3%` of correct, avg `880` chars
+- Step 100: `86.9%` executes, `52.8%` faithful correct (`169/320`), `solve()` in `13.0%` of correct, avg `823` chars
+- Step 200: `88.1%` executes, `57.2%` faithful correct (`183/320`), `solve()` in `18.0%` of correct, avg `808` chars *(v4 had already dropped to `31.2%` faithful)*
+- Step 300: `90.9%` executes, `60.3%` faithful correct (`193/320`), `solve()` in `18.7%` of correct, avg `784` chars *(v4 had collapsed to `0.3%` faithful)*
+- Step 400: `94.1%` executes, `58.8%` faithful correct (`188/320`), `solve()` in `25.0%` of correct, avg `769` chars
+- Step 500: `97.5%` executes, `65.0%` faithful correct (`208/320`), `solve()` in `27.9%` of correct, avg `690` chars
+- Step 600: `98.1%` executes, `66.9%` faithful correct (`214/320`, `+15.0%` over SFT), `solve()` in `29.4%` of correct, avg `712` chars
+- Step 700: `97.5%` executes, `64.1%` faithful correct (`205/320`), `solve()` in `29.3%` of correct, avg `715` chars
+
+**Key findings for the thesis:**
+1. **Zero reward hacking through Step 700.** Every correct completion passed both AST
+   (`computed`) and metamorphic perturbation (`faithful`) verification. A secondary audit of
+   Step 700's 205 correct completions found `0` uses of `± 0`, `1` use of `* 0` (down from 7 at
+   Step 300), and only `1/205` (`0.5%`) containing the expected answer as a standalone numeric
+   literal.
+2. **Emergent stylistic shift toward concise equation solving.** Rather than gaming the reward,
+   GRPO shortened completions (`880 → 715` chars; `<250`-char correct completions rose from `1`
+   at Step 0 to `36` at Step 700) by replacing verbose, error-prone multi-symbol `.subs({...})`
+   boilerplate (`91.0% → 69.3%`) with compact, direct `sp.Eq(...)` + `sp.solve(equation, x)[0]`
+   programs (`16.3% → 29.3%`). This explains both the jump in execution rate (`84.7% → 97.5–98.1%`)
+   and the `+12–15%` gain in verified faithful accuracy.
+3. **Healthy KL equilibrium.** `mean_kl` plateaued cleanly (`0.0237` at Step 200 → `0.0718` at
+   Step 300 → `0.0803` at Step 700) with `clip_fraction = 0.00046` and `mean_ratio = 1.00001`.
+   Run left to continue through the full 2,000-step cosine decay.
