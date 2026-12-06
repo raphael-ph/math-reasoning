@@ -110,8 +110,10 @@ _FEW_SHOT_MESSAGES = [
 class ArenaModelSpec:
     name: str
     backend: str  # "local" or "hf"
-    target: str   # local checkpoint path or Hugging Face repo ID
+    target: str   # local checkpoint path or Hugging Face repo ID (or PEFT adapter ID if base_model is set)
     prompt_style: str = "chat"  # "chat" (2-shot chat template) or "sympy_mistral" (raw Question/Answer)
+    base_model: Optional[str] = None    # set when `target` is a PEFT/LoRA adapter
+    tokenizer_id: Optional[str] = None  # optional separate tokenizer repo (e.g. tfshaman/SymPy-Mistral-tokenizer)
 
 
 ARENA_MODELS: Dict[str, ArenaModelSpec] = {
@@ -125,7 +127,14 @@ ARENA_MODELS: Dict[str, ArenaModelSpec] = {
     "gemma_3_1b": ArenaModelSpec("gemma_3_1b", "hf", "google/gemma-3-1b-it", "chat"),
     "qwen25_math_1.5b": ArenaModelSpec("qwen25_math_1.5b", "hf", "Qwen/Qwen2.5-Math-1.5B-Instruct", "chat"),
     "qwen25_coder_7b": ArenaModelSpec("qwen25_coder_7b", "hf", "Qwen/Qwen2.5-Coder-7B-Instruct", "chat"),
-    "sympy_mistral": ArenaModelSpec("sympy_mistral", "hf", "tfshaman/SymPy-Mistral", "sympy_mistral"),
+    "sympy_mistral": ArenaModelSpec(
+        "sympy_mistral",
+        "hf",
+        "tfshaman/SymPy-Mistral",
+        "sympy_mistral",
+        base_model="meta-math/MetaMath-Mistral-7B",
+        tokenizer_id="tfshaman/SymPy-Mistral-tokenizer",
+    ),
 }
 
 
@@ -200,11 +209,13 @@ def run_hf_model(
     load_in_4bit: bool = False,
 ) -> Dict[str, float]:
     _logger.info(f"Loading HF model {spec.target} (4bit={load_in_4bit})...")
-    tokenizer = AutoTokenizer.from_pretrained(spec.target)
+    tok_repo = spec.tokenizer_id or spec.base_model or spec.target
+    tok_kwargs = {"use_fast": False} if spec.tokenizer_id else {}
+    tokenizer = AutoTokenizer.from_pretrained(tok_repo, **tok_kwargs)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    load_kwargs = {"torch_dtype": torch.bfloat16}
+    load_kwargs: Dict[str, object] = {"dtype": torch.bfloat16}
     if load_in_4bit:
         from transformers import BitsAndBytesConfig
 
@@ -214,12 +225,23 @@ def run_hf_model(
             bnb_4bit_quant_type="nf4",
         )
         load_kwargs["device_map"] = "auto"
-    else:
-        load_kwargs["device_map"] = device if device.startswith("cuda") else None
 
-    model = AutoModelForCausalLM.from_pretrained(spec.target, **load_kwargs)
-    if not load_in_4bit and not device.startswith("cuda"):
-        model.to(device)
+    model_repo = spec.base_model or spec.target
+    model = AutoModelForCausalLM.from_pretrained(model_repo, **load_kwargs)
+    if spec.base_model is not None:
+        # PEFT / LoRA adapter (e.g. tfshaman/SymPy-Mistral on meta-math/MetaMath-Mistral-7B).
+        try:
+            from peft import PeftModel
+        except ImportError as exc:
+            raise ImportError(
+                f"{spec.target} is a PEFT LoRA adapter — install `peft` (e.g. `uv pip install peft`)."
+            ) from exc
+        if len(tokenizer) != model.get_input_embeddings().weight.shape[0]:
+            model.resize_token_embeddings(len(tokenizer))
+        model = PeftModel.from_pretrained(model, spec.target)
+
+    if not load_in_4bit:
+        model = model.to(device)
     model.eval()
 
     num_params = sum(p.numel() for p in model.parameters())
