@@ -127,14 +127,6 @@ ARENA_MODELS: Dict[str, ArenaModelSpec] = {
     "gemma_3_1b": ArenaModelSpec("gemma_3_1b", "hf", "google/gemma-3-1b-it", "chat"),
     "qwen25_math_1.5b": ArenaModelSpec("qwen25_math_1.5b", "hf", "Qwen/Qwen2.5-Math-1.5B-Instruct", "chat"),
     "qwen25_coder_7b": ArenaModelSpec("qwen25_coder_7b", "hf", "Qwen/Qwen2.5-Coder-7B-Instruct", "chat"),
-    "sympy_mistral": ArenaModelSpec(
-        "sympy_mistral",
-        "hf",
-        "tfshaman/SymPy-Mistral",
-        "sympy_mistral",
-        base_model="meta-math/MetaMath-Mistral-7B",
-        tokenizer_id="tfshaman/SymPy-Mistral-tokenizer",
-    ),
 }
 
 
