@@ -51,14 +51,21 @@ grpo-formalizer:
 	uv run -m scripts.train_grpo --sft-model $(SFT_MODEL)
 
 # --- Benchmark ---
-# CHECKPOINT is required — any SFT or GRPO checkpoint .pt path. LIMIT is optional (only
-# evaluate the first N holdout rows — useful for a quick smoke test; Transformer.generate()
-# has no KV-cache, so the full ~2000-row holdout will be slow, same reason GRPO rollouts are).
+# CHECKPOINT is required — any SFT or GRPO checkpoint .pt path. LIMIT and SAMPLES are optional.
 run-benchmark:
 ifndef CHECKPOINT
-	$(error CHECKPOINT is required. Usage: make run-benchmark CHECKPOINT=models/grpo/formalizer_v1/best_model.pt [LIMIT=100])
+	$(error CHECKPOINT is required. Usage: make run-benchmark CHECKPOINT=models/grpo/formalizer_v5/best_model.pt [LIMIT=100] [SAMPLES=8])
 endif
-	uv run -m scripts.run_benchmark --checkpoint $(CHECKPOINT) $(if $(LIMIT),--limit $(LIMIT),)
+	uv run -m scripts.run_benchmark --checkpoint $(CHECKPOINT) $(if $(LIMIT),--limit $(LIMIT),) $(if $(SAMPLES),--num-samples $(SAMPLES),)
+
+# --- Formalization Arena ---
+# Runs local Formalizer checkpoints + open-weight HF baselines on the same holdout and logs to MLflow.
+# Examples:
+#   make run-arena                                        # full pass@1 arena on all 2000 rows
+#   make run-arena SAMPLES=8 LIMIT=250                    # pass@8 on 250 holdout rows
+#   make run-arena MODELS="grpo_v5 gemma_3_270m" LIMIT=20 # quick subset smoke test
+run-arena:
+	uv run -m scripts.run_arena $(if $(MODELS),--models $(MODELS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(SAMPLES),--num-samples $(SAMPLES),) $(if $(STRIP_ANSWER),--strip-answer,) $(if $(FOURBIT),--load-in-4bit,)
 
 mlflow-ui:
 	mlflow ui --backend-store-uri sqlite:///mlruns.db --port 5000
