@@ -46,6 +46,7 @@ class FormalizerInference(InferenceEngine):
         self.model.load_state_dict(state_dict)
         self.model.to("cuda")
         self.model.eval()
+        self.model.fuse_attention()
         self.eos_token_id = self.tokenizer.token_to_id(EOS_TOKEN)
 
     @torch.no_grad()

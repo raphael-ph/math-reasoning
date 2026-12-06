@@ -134,6 +134,7 @@ def load_model(checkpoint_path: Path, vocab_size: int, context_size: int, device
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
+    model.fuse_attention()
     return model
 
 
