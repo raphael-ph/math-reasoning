@@ -53,6 +53,27 @@ class KVCache:
         self._len[key] = end
         return self._k[key][:, :end, :], self._v[key][:, :end, :]
 
+    def update_fused(
+        self,
+        layer_idx: int,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Batched 4D KV-cache update for fused multi-head attention: (B, n_heads, T_new, head_size)."""
+        key = (layer_idx, 0)
+        B, n_heads, T_new, H = k_new.shape
+        if key not in self._k:
+            self._k[key] = torch.empty(B, n_heads, self.max_seq_len, H, dtype=k_new.dtype, device=k_new.device)
+            self._v[key] = torch.empty(B, n_heads, self.max_seq_len, H, dtype=v_new.dtype, device=v_new.device)
+            self._len[key] = 0
+
+        start = self._len[key]
+        end = start + T_new
+        self._k[key][:, :, start:end, :] = k_new
+        self._v[key][:, :, start:end, :] = v_new
+        self._len[key] = end
+        return self._k[key][:, :, :end, :], self._v[key][:, :, :end, :]
+
 
 # --- Attention Head ---
 class AttentionHead(nn.Module):
@@ -211,6 +232,44 @@ class MultiHeadAttention(nn.Module):
         self.heads = nn.ModuleList([AttentionHead(emb_dim, head_size, context_size) for _ in range(n_heads)])
         self.linear = nn.Linear(emb_dim, emb_dim)
         self.dropout = nn.Dropout(dropout)
+        self._qkv_weight: torch.Tensor | None = None
+
+    def fuse_heads(self) -> None:
+        """Packs per-head Q/K/V weights into one fused (3*C, C) matrix for fast eval/inference.
+
+        Stored as a non-parameter attribute so state_dict keys and parameter counts remain
+        unchanged. Call after `.to(device)` and `.eval()`.
+        """
+        w_q = torch.cat([h.q.weight.detach() for h in self.heads], dim=0)
+        w_k = torch.cat([h.k.weight.detach() for h in self.heads], dim=0)
+        w_v = torch.cat([h.v.weight.detach() for h in self.heads], dim=0)
+        self._qkv_weight = torch.cat([w_q, w_k, w_v], dim=0).contiguous()
+        self._n_heads = len(self.heads)
+        self._head_size = self.heads[0].head_size
+
+    def _forward_fused(self, x, kv_cache: KVCache | None = None, layer_idx: int = 0):
+        B, T, C = x.shape
+        H, D = self._n_heads, self._head_size
+
+        qkv = F.linear(x, self._qkv_weight)
+        Q, K, V = qkv.split(C, dim=-1)
+        Q = Q.view(B, T, H, D).transpose(1, 2)
+        K = K.view(B, T, H, D).transpose(1, 2)
+        V = V.view(B, T, H, D).transpose(1, 2)
+
+        start = kv_cache.seq_len(layer_idx, 0) if kv_cache is not None else 0
+        cos = self.heads[0].cos[start : start + T].to(Q.dtype)[None, None, :, :]
+        sin = self.heads[0].sin[start : start + T].to(Q.dtype)[None, None, :, :]
+        rot = self.heads[0]._rotate_half
+        Q = (Q * cos) + (rot(Q) * sin)
+        K = (K * cos) + (rot(K) * sin)
+
+        if kv_cache is not None:
+            K, V = kv_cache.update_fused(layer_idx, K, V)
+
+        out = F.scaled_dot_product_attention(Q, K, V, is_causal=(T > 1), dropout_p=0.0)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.dropout(self.linear(out))
 
     def forward(self, x, kv_cache: KVCache | None = None, layer_idx: int = 0):
         """Applying the Multi-Head Attention in parallel
@@ -221,6 +280,9 @@ class MultiHeadAttention(nn.Module):
         >>> "Multi-head attention allows the model to jointly attend to information from different representation
         >>> subspaces at different positions. With a single attention head, averaging inhibits this."
         """
+        if self._qkv_weight is not None and not self.training:
+            return self._forward_fused(x, kv_cache=kv_cache, layer_idx=layer_idx)
+
         out = torch.cat(
             [h(x, kv_cache=kv_cache, layer_idx=layer_idx, head_idx=i) for i, h in enumerate(self.heads)],
             dim=-1,
@@ -278,6 +340,12 @@ class Transformer(nn.Module):
         self.blocks = nn.Sequential(*[Block(n_heads, emb_dim, context_size) for _ in range(n_layers)])
         self.layer_norm = nn.LayerNorm(emb_dim)
         self.linear = nn.Linear(emb_dim, vocab_size)
+
+    def fuse_attention(self) -> "Transformer":
+        """Fuses per-head Q/K/V weights across all blocks for fast eval/inference."""
+        for block in self.blocks:
+            block.self_attention.fuse_heads()
+        return self
     
     def forward(self, idx, targets=None, kv_cache: KVCache | None = None):
         """Implementing the forward pass on the Transformer"""

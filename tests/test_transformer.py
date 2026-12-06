@@ -157,4 +157,28 @@ class TestTransformer(unittest.TestCase):
             out_uncached_long, _ = self.model.generate(prompt, max_new_tokens=14, temperature=0, use_cache=False)
             self.assertTrue(torch.equal(out_cached_long, out_uncached_long))
 
+    def test_fused_attention_matches_unfused_logits_and_generate(self):
+        """Fused QKV multi-head attention must match unfused logits (<1e-5) and produce
+        bit-for-bit identical greedy generations without altering state_dict or param count."""
+        self.model.eval()
+        keys_before = list(self.model.state_dict().keys())
+        params_before = sum(p.numel() for p in self.model.parameters())
+
+        x = torch.randint(0, VOCAB_SIZE, (3, 10))
+        prompt = torch.randint(0, VOCAB_SIZE, (3, 6))
+        with torch.no_grad():
+            unfused_logits, _ = self.model(x)
+            unfused_gen, _ = self.model.generate(prompt, max_new_tokens=12, temperature=0, use_cache=True)
+
+        self.model.fuse_attention()
+        self.assertEqual(list(self.model.state_dict().keys()), keys_before)
+        self.assertEqual(sum(p.numel() for p in self.model.parameters()), params_before)
+
+        with torch.no_grad():
+            fused_logits, _ = self.model(x)
+            fused_gen, _ = self.model.generate(prompt, max_new_tokens=12, temperature=0, use_cache=True)
+
+        self.assertTrue(torch.allclose(fused_logits, unfused_logits, atol=1e-5))
+        self.assertTrue(torch.equal(fused_gen, unfused_gen))
+
 unittest.main(argv=[""], exit=False, verbosity=2)
