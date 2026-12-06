@@ -12,6 +12,7 @@ dependencies = [
     "einops>=0.8.2",
     "mlflow>=3.8.1",
     "numpy>=2.4.4",
+    "peft>=0.22.0",
     "pydantic>=2.12.5",
     "pytest>=9.0.2",
     "torch>=2.11.0",
