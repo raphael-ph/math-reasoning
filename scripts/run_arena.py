@@ -7,13 +7,13 @@ Usage:
     python -m scripts.run_arena
 
     # Quick smoke test on 10 rows with a subset of models
-    python -m scripts.run_arena --models grpo_v5 gemma_3_270m qwen25_coder_0.5b --limit 10
+    python -m scripts.run_arena --models malba-RL-v5 gemma_3_270m qwen25_coder_0.5b --limit 10
 
     # Pass@8 evaluation on 250 holdout rows
     python -m scripts.run_arena --num-samples 8 --limit 250
 
     # Strip `#### / The answer is:` tail (MCTS deployment test)
-    python -m scripts.run_arena --models grpo_v5 gemma_3_1b --strip-answer --limit 250
+    python -m scripts.run_arena --models malba-RL-v5 gemma_3_1b --strip-answer --limit 250
 """
 import argparse
 import gc
@@ -110,23 +110,20 @@ _FEW_SHOT_MESSAGES = [
 class ArenaModelSpec:
     name: str
     backend: str  # "local" or "hf"
-    target: str   # local checkpoint path or Hugging Face repo ID (or PEFT adapter ID if base_model is set)
-    prompt_style: str = "chat"  # "chat" (2-shot chat template) or "sympy_mistral" (raw Question/Answer)
-    base_model: Optional[str] = None    # set when `target` is a PEFT/LoRA adapter
-    tokenizer_id: Optional[str] = None  # optional separate tokenizer repo (e.g. tfshaman/SymPy-Mistral-tokenizer)
+    target: str   # local checkpoint path or Hugging Face repo ID
 
 
 ARENA_MODELS: Dict[str, ArenaModelSpec] = {
-    # --- Local 178M Formalizer ablation ladder ---
-    "sft_v3": ArenaModelSpec("sft_v3", "local", "models/sft/formalizer_v3/final_model.pt"),
-    "grpo_v4": ArenaModelSpec("grpo_v4", "local", "models/grpo/formalizer_v4/best_model.pt"),
-    "grpo_v5": ArenaModelSpec("grpo_v5", "local", "models/grpo/formalizer_v5/best_model.pt"),
+    # --- Local 178M Malba Formalizer ablation ladder ---
+    "malba-instruct-v3": ArenaModelSpec("malba-instruct-v3", "local", "models/sft/formalizer_v3/final_model.pt"),
+    "malba-RL-v4": ArenaModelSpec("malba-RL-v4", "local", "models/grpo/formalizer_v4/best_model.pt"),
+    "malba-RL-v5": ArenaModelSpec("malba-RL-v5", "local", "models/grpo/formalizer_v5/best_model.pt"),
     # --- Open-weight HF baselines (small -> 7B) ---
-    "gemma_3_270m": ArenaModelSpec("gemma_3_270m", "hf", "google/gemma-3-270m-it", "chat"),
-    "qwen25_coder_0.5b": ArenaModelSpec("qwen25_coder_0.5b", "hf", "Qwen/Qwen2.5-Coder-0.5B-Instruct", "chat"),
-    "gemma_3_1b": ArenaModelSpec("gemma_3_1b", "hf", "google/gemma-3-1b-it", "chat"),
-    "qwen25_math_1.5b": ArenaModelSpec("qwen25_math_1.5b", "hf", "Qwen/Qwen2.5-Math-1.5B-Instruct", "chat"),
-    "qwen25_coder_7b": ArenaModelSpec("qwen25_coder_7b", "hf", "Qwen/Qwen2.5-Coder-7B-Instruct", "chat"),
+    "gemma_3_270m": ArenaModelSpec("gemma_3_270m", "hf", "google/gemma-3-270m-it"),
+    "qwen25_coder_0.5b": ArenaModelSpec("qwen25_coder_0.5b", "hf", "Qwen/Qwen2.5-Coder-0.5B-Instruct"),
+    "gemma_3_1b": ArenaModelSpec("gemma_3_1b", "hf", "google/gemma-3-1b-it"),
+    "qwen25_math_1.5b": ArenaModelSpec("qwen25_math_1.5b", "hf", "Qwen/Qwen2.5-Math-1.5B-Instruct"),
+    "qwen25_coder_7b": ArenaModelSpec("qwen25_coder_7b", "hf", "Qwen/Qwen2.5-Coder-7B-Instruct"),
 }
 
 
@@ -138,11 +135,7 @@ def extract_python_code(text: str) -> str:
     return text.strip()
 
 
-def format_hf_prompt(tokenizer, prompt_input: str, prompt_style: str) -> str:
-    if prompt_style == "sympy_mistral":
-        # Native prompt format from tfshaman/SymPy-Mistral's Hugging Face model card.
-        return f"Question {prompt_input}\n\nAnswer: "
-
+def format_hf_prompt(tokenizer, prompt_input: str) -> str:
     messages = [{"role": "system", "content": _SYSTEM_PROMPT}] + _FEW_SHOT_MESSAGES + [
         {"role": "user", "content": prompt_input}
     ]
@@ -201,9 +194,7 @@ def run_hf_model(
     load_in_4bit: bool = False,
 ) -> Dict[str, float]:
     _logger.info(f"Loading HF model {spec.target} (4bit={load_in_4bit})...")
-    tok_repo = spec.tokenizer_id or spec.base_model or spec.target
-    tok_kwargs = {"use_fast": False} if spec.tokenizer_id else {}
-    tokenizer = AutoTokenizer.from_pretrained(tok_repo, **tok_kwargs)
+    tokenizer = AutoTokenizer.from_pretrained(spec.target)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -218,20 +209,7 @@ def run_hf_model(
         )
         load_kwargs["device_map"] = "auto"
 
-    model_repo = spec.base_model or spec.target
-    model = AutoModelForCausalLM.from_pretrained(model_repo, **load_kwargs)
-    if spec.base_model is not None:
-        # PEFT / LoRA adapter (e.g. tfshaman/SymPy-Mistral on meta-math/MetaMath-Mistral-7B).
-        try:
-            from peft import PeftModel
-        except ImportError as exc:
-            raise ImportError(
-                f"{spec.target} is a PEFT LoRA adapter — install `peft` (e.g. `uv pip install peft`)."
-            ) from exc
-        if len(tokenizer) != model.get_input_embeddings().weight.shape[0]:
-            model.resize_token_embeddings(len(tokenizer))
-        model = PeftModel.from_pretrained(model, spec.target)
-
+    model = AutoModelForCausalLM.from_pretrained(spec.target, **load_kwargs)
     if not load_in_4bit:
         model = model.to(device)
     model.eval()
@@ -242,14 +220,14 @@ def run_hf_model(
     try:
         # Warmup pass so CUDA kernel compilation / allocator init doesn't distort prompt #0 TTFT.
         if rows:
-            warm_text = format_hf_prompt(tokenizer, rows[0].prompt_input, spec.prompt_style)
+            warm_text = format_hf_prompt(tokenizer, rows[0].prompt_input)
             warm_inputs = tokenizer(warm_text, return_tensors="pt").to(input_device)
             with torch.no_grad():
                 model.generate(**warm_inputs, max_new_tokens=2, do_sample=False, pad_token_id=tokenizer.pad_token_id)
             sync_device(device)
 
         def _gen(prompt_input: str) -> GenerationResult:
-            formatted = format_hf_prompt(tokenizer, prompt_input, spec.prompt_style)
+            formatted = format_hf_prompt(tokenizer, prompt_input)
             inputs = tokenizer(formatted, return_tensors="pt").to(input_device)
             prompt_len = int(inputs["input_ids"].shape[1])
 
@@ -320,7 +298,6 @@ def run_hf_model(
             extra_params={
                 "backend": "hf",
                 "hf_repo_id": spec.target,
-                "prompt_style": spec.prompt_style,
                 "load_in_4bit": load_in_4bit,
                 "strip_answer": strip_answer,
             },

@@ -63,7 +63,7 @@ endif
 # Examples:
 #   make run-arena                                        # full pass@1 arena on all 2000 rows
 #   make run-arena SAMPLES=8 LIMIT=250                    # pass@8 on 250 holdout rows
-#   make run-arena MODELS="grpo_v5 gemma_3_270m" LIMIT=20 # quick subset smoke test
+#   make run-arena MODELS="malba-RL-v5 gemma_3_270m" LIMIT=20 # quick subset smoke test
 run-arena:
 	uv run -m scripts.run_arena $(if $(MODELS),--models $(MODELS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(SAMPLES),--num-samples $(SAMPLES),) $(if $(STRIP_ANSWER),--strip-answer,) $(if $(FOURBIT),--load-in-4bit,)
 

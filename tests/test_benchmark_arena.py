@@ -85,7 +85,7 @@ class TestBenchmarkAndArena(unittest.TestCase):
         self.assertAlmostEqual(m["approx_gflops_per_completion"], 2.0 * 100e6 * 75.0 / 1e9)
 
     def test_arena_registry_contains_expected_models(self):
-        for name in ("sft_v3", "grpo_v4", "grpo_v5", "gemma_3_270m", "gemma_3_1b", "qwen25_coder_7b"):
+        for name in ("malba-instruct-v3", "malba-RL-v4", "malba-RL-v5", "gemma_3_270m", "gemma_3_1b", "qwen25_coder_7b"):
             self.assertIn(name, ARENA_MODELS)
 
 
