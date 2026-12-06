@@ -795,3 +795,56 @@ through Step 700 (35% of the 2,000-step cosine schedule).
 3. **Healthy KL equilibrium.** `mean_kl` plateaued cleanly (`0.0237` at Step 200 → `0.0718` at
    Step 300 → `0.0803` at Step 700) with `clip_fraction = 0.00046` and `mean_ratio = 1.00001`.
    Run left to continue through the full 2,000-step cosine decay.
+
+---
+
+## 2026-12-06 — GRPO v5 completion, `Malba` model naming, and Formalization Arena smoke test
+
+**GRPO v5 final result (`models/grpo/formalizer_v5/best_model.pt`, Step 1900).**
+Letting v5 finish the full 2,000-step cosine schedule paid off strongly during the `3e-7`
+cooldown (Steps 1600–1900), peaking on the final eval:
+- `val_reward_mean`: `1.3594` (Step 0) → **`1.7375`** (Step 1900, `+0.378`)
+- `val_execute_rate`: `84.7%` → **`99.1%`** (`317/320`, only 3 runtime/typo failures)
+- `val_correct_rate` (verified computed + faithful): `51.9%` → **`74.7%`** (`+22.8%`), `pass@8`: `38/40` (`95.0%`; peaked at `39/40` / `97.5%` at Step 1800)
+- Difficulty breakdown (Step 0 → Step 1900): Hard (`0–1/8` at S0) `6.2% → 57.3%` (`+51.0%`), Medium `33.8% → 66.2%` (`+32.5%`), Easy `92.4% → 91.0%` (`-1.4%`, essentially zero forgetting)
+- Anti-hacking held to the end: `0` AST/perturbation failures, `1/239` (`0.4%`) answer-literal overlap, `mean_kl = 0.0741`, `clip_fraction = 0.0`, `mean_ratio = 0.99993`.
+
+**Naming decision (`Malba`).**
+Named the 178M Formalizer family **Malba** (honoring Brazilian mathematician and author
+*Malba Tahan* / *O Homem que Calculava*, famous for turning informal stories into exact
+mathematics), following the DeepSeekMath post-training naming convention:
+- `malba-instruct-v3` — SFT baseline (`models/sft/formalizer_v3/final_model.pt`)
+- `malba-RL-v4` — GRPO with naive outcome-only reward (reward-hacking ablation)
+- `malba-RL-v5` — GRPO with AST + metamorphic input-perturbation reward (final)
+
+**Formalization Arena (`scripts/run_arena.py` on top of `scripts/run_benchmark.py`).**
+Built a unified MLflow-logged evaluation arena (`Formalization_Arena`) to position Malba on a
+**Faithful Accuracy vs. Inference FLOPs** Pareto frontier against open-weight models (`gemma_3_270m`,
+`qwen25_coder_0.5b`, `gemma_3_1b`, `qwen25_math_1.5b`, `qwen25_coder_7b`), measuring
+GSM8K/MATH stratified `pass@1` & `pass@k`, CUDA-synchronized `TTFT`, `tokens/sec`,
+`decode_tokens/sec`, and `approx_gflops_per_completion` ($2N \times \text{avg\_gen\_tokens} / 10^9$).
+Dropped `tfshaman/SymPy-Mistral` from the lineup after testing showed it is a PEFT LoRA adapter
+requiring a separate `sentencepiece` tokenizer; kept the HF baseline suite dependency-light.
+
+**First 10-row holdout smoke test (6 GSM8K, 4 MATH, greedy `pass@1`):**
+
+| Model | Params | Exec | Pass@1 | GSM8K | MATH | TTFT | Tok/s | DecT/s | GFLOPs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qwen25_math_1.5b` | 1.54B | 100.0% | 100.0% | 100.0% | 100.0% | 24.1ms | 100.2 | 102.9 | 167.0 |
+| `qwen25_coder_7b` | 7.62B | 100.0% | 100.0% | 100.0% | 100.0% | 90.7ms | 45.2 | 47.7 | 913.9 |
+| **`malba-RL-v5`** | **178M** | **100.0%** | **80.0%** | **66.7%** | **100.0%** | **42.1ms** | **31.4** | **31.5** | **42.0** |
+| `qwen25_coder_0.5b` | 494M | 90.0% | 50.0% | 33.3% | 75.0% | 10.1ms | 121.3 | 121.7 | 69.6 |
+| `malba-instruct-v3` | 178M | 80.0% | 30.0% | 50.0% | 0.0% | 53.1ms | 31.7 | 31.8 | 81.8 |
+| `gemma_3_1b` | 1.00B | 50.0% | 20.0% | 16.7% | 25.0% | 22.2ms | 61.2 | 61.6 | 132.4 |
+| `malba-RL-v4` | 178M | 90.0% | 0.0% | 0.0% | 0.0% | 42.1ms | 31.6 | 31.7 | 67.2 |
+| `gemma_3_270m` | 268M | 80.0% | 0.0% | 0.0% | 0.0% | 13.0ms | 84.4 | 84.5 | 40.8 |
+
+**Initial takeaways (pending full 2,000-row run):**
+1. `malba-RL-v5` sits cleanly on the Pareto frontier: outperforms every open model under 1.5B
+   (including `qwen25_coder_0.5b` by +30% and `gemma_3_1b` by +60%) at `42.0` GFLOPs (~4× cheaper
+   than `qwen25_math_1.5b` and ~22× cheaper than `qwen25_coder_7b`), and empirically motivates
+   pairing a small Gemma solver (`gemma_3_270m` 0% / `gemma_3_1b` 20%) with Malba for MCTS.
+2. `malba-RL-v4` drops to `0.0%` under the anti-hacking evaluator while `malba-RL-v5` reaches
+   `80.0%` at half the GFLOPs of `malba-instruct-v3` (`42.0` vs. `81.8`).
+3. Malba's lower wall-clock `Tok/s` (`31.4` vs. HF's `61–121`) reflects unfused Python per-head
+   attention loops in `src/models/transformer.py` rather than compute cost (GFLOPs).
