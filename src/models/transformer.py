@@ -337,7 +337,16 @@ class Transformer(nn.Module):
         probs = probs / probs.sum(dim=-1, keepdim=True)
         return probs
 
-    def generate(self, idx, max_new_tokens, top_p=None, eos_token_id=None, temperature=1.0, use_cache=True):
+    def generate(
+        self,
+        idx,
+        max_new_tokens,
+        top_p=None,
+        eos_token_id=None,
+        temperature=1.0,
+        use_cache=True,
+        on_first_token=None,
+    ):
         """Implementing the inference pass of the transformer"""
         finished = torch.zeros(idx.shape[0], dtype=torch.bool, device=idx.device)
         loss = None
@@ -372,6 +381,8 @@ class Transformer(nn.Module):
                 next_token = torch.multinomial(probs, 1)
             # now we concatenate the next token on the sequence
             idx = torch.cat((idx, next_token), dim=-1)
+            if step == 0 and on_first_token is not None:
+                on_first_token()
 
             # stop once every sequence in the batch has produced the EOS token
             if eos_token_id is not None:
