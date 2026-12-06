@@ -18,6 +18,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -283,6 +284,9 @@ def evaluate_generator(
         f"(GSM8K: {len(rows) - n_math}, MATH: {n_math}, k={num_samples})"
     )
 
+    t_loop_start = time.perf_counter()
+    log_every = 5 if len(rows) <= 50 else 25
+
     for i, row in enumerate(rows):
         gen = generate_fn(row.prompt_input)
         prompt_timings.append({
@@ -305,8 +309,17 @@ def evaluate_generator(
                 **reward_fn.last_diagnostics,
             })
 
-        if (i + 1) % 50 == 0 or (i + 1) == len(rows):
-            _logger.info(f"  {run_name}: {i + 1}/{len(rows)} prompts done")
+        done = i + 1
+        if done % log_every == 0 or done == len(rows):
+            elapsed = time.perf_counter() - t_loop_start
+            eta = (elapsed / done) * (len(rows) - done)
+            running_acc = sum(1 for r in records if r["correct"]) / len(records) * 100.0
+            running_exec = sum(1 for r in records if r["executes"]) / len(records) * 100.0
+            _logger.info(
+                f"  [{run_name}] {done}/{len(rows)} ({done / len(rows) * 100:4.1f}%) | "
+                f"Exec: {running_exec:5.1f}% | Pass@1: {running_acc:5.1f}% | "
+                f"Elapsed: {timedelta(seconds=int(elapsed))} | ETA: {timedelta(seconds=int(eta))}"
+            )
 
     df = pd.DataFrame(records)
     metrics = compute_metrics(df, prompt_timings, num_params=num_params, num_samples=num_samples)
