@@ -848,3 +848,54 @@ requiring a separate `sentencepiece` tokenizer; kept the HF baseline suite depen
    `80.0%` at half the GFLOPs of `malba-instruct-v3` (`42.0` vs. `81.8`).
 3. Malba's lower wall-clock `Tok/s` (`31.4` vs. HF's `61–121`) reflects unfused Python per-head
    attention loops in `src/models/transformer.py` rather than compute cost (GFLOPs).
+
+---
+
+## 2026-12-06 — Stage 1 wrap-up: fused QKV inference (9× speedup), full 2,000-row Formalization Arena, and `strip-answer` MCTS validation
+
+**Inference optimization (`src/models/transformer.py`, `eabeb29`, `2f2cc27`).**
+Eliminated the Python 12-head attention loop at inference time via `Transformer.fuse_attention()`
+(packing per-head `Q/K/V` weights into a single `(3*C, C)` projection + batched 4D RoPE,
+`KVCache.update_fused`, and single SDPA call per layer; zero retraining, bit-for-bit identical
+greedy generation verified in `tests/test_transformer.py`). On the RTX 5070 Ti, Malba jumped
+from **`31.4 tok/s` (`42.1 ms` TTFT)** to **`284.7 tok/s` (`4.6 ms` TTFT)** — a **9× speedup**,
+making Malba the fastest model in the entire arena.
+
+**Full 2,000-row Formalization Arena leaderboard (`Formalization_Arena`, greedy `pass@1`, scored by `SympyRewardFn`):**
+
+| Model | Params | Exec | Pass@1 | GSM8K | MATH | TTFT | Tok/s | DecT/s | GFLOPs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qwen25_coder_7b` | 7.62B | 97.5% | 92.3% | 95.1% | 80.1% | 96.3ms | 45.7 | 47.9 | 1169.8 |
+| `qwen25_math_1.5b` | 1.54B | 93.8% | 77.6% | 80.3% | 65.8% | 25.1ms | 101.6 | 103.8 | 227.4 |
+| **`malba-RL-v5`** | **178M** | **96.6%** | **66.1%** | **69.4%** | **51.8%** | **4.6ms** | **284.3** | **284.7** | **81.7** |
+| `qwen25_coder_0.5b` | 494M | 94.4% | 53.6% | 53.5% | 53.9% | 10.2ms | 122.4 | 122.8 | 72.3 |
+| `malba-instruct-v3` | 178M | 89.2% | 50.6% | 53.0% | 40.2% | 4.5ms | 286.1 | 286.4 | 98.2 |
+| `gemma_3_1b` | 1.00B | 73.3% | 20.6% | 22.8% | 11.1% | 23.1ms | 60.4 | 60.7 | 170.9 |
+| `gemma_3_270m` | 268M | 87.3% | 2.1% | 2.0% | 2.4% | 12.9ms | 83.0 | 83.1 | 43.9 |
+| `malba-RL-v4` | 178M | 96.9% | 1.0% | 1.2% | 0.0% | 4.5ms | 284.4 | 284.8 | 81.8 |
+
+*(Methodology note for the thesis: Malba is specialized in-distribution on 30k `metamath_sympy_v1`
+rows, whereas HF baselines are evaluated 2-shot off-the-shelf to test whether general/code open
+models can replace a dedicated formalizer inside MCTS without fine-tuning.)*
+
+**Forensic failure-mode audit (`malba-RL-v5` vs. `gemma_3_1b`, 2,000 rows):**
+- **Zero sandbox bias:** `gemma_3_1b` had **`0` `ImportError`s** across all 2,000 rows. Its errors
+  were genuine SymPy/math failures: `33.2%` (`664`) ran cleanly with wrong numeric output,
+  `26.7%` (`534`) crashed (`142 SyntaxError`, `107 IndexError`, `103 SympifyError`, `67 NameError`),
+  `13.5%` (`270`) printed un-substituted symbolic expressions, and `5.9%` (`119`) failed AST/perturbation.
+- **`malba-RL-v5` cleanliness:** `1,322` (`66.1%`) faithful & correct, only `3` (`0.1%`) AST
+  fails, `10` (`0.5%`) perturbation fails, `68` (`3.4%`) crashes, `66` (`3.3%`) non-numeric
+  stdout, and `531` (`26.6%`) genuine wrong-math formalizations.
+
+**MCTS-readiness validation (`Formalization_Arena_StripAnswer`, `STRIP_ANSWER=1`, 500 holdout rows):**
+Stripping the entire `#### <ans>\nThe answer is: <ans>` suffix from prompts caused **zero drop**
+in `malba-RL-v5`:
+
+| Model (`STRIP_ANSWER=1`, `n=500`) | Exec | Pass@1 | GSM8K | MATH | TTFT | DecT/s | GFLOPs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`malba-RL-v5`** | **96.6%** | **67.0%** | **70.0%** | **52.4%** | **4.5ms** | **285.8** | **82.8** |
+| `malba-instruct-v3` | 88.0% | 54.0% | 56.7% | 40.5% | 4.6ms | 287.9 | 97.3 |
+
+**Decision:** Stage 1 (`Malba-178M`) is complete and frozen. Proceeding to **Stage 2**: aligning
+**`Gemma-3-1B-Malba`** (1.0B solver + 178M Malba symbolic verifier = ~1.18B total neuro-symbolic
+system) via MCTS, with external evaluation on GSM8K, MATH-500, ENEM, and BLUEX (USP/FUVEST + UNICAMP).
