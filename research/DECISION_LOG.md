@@ -899,3 +899,45 @@ in `malba-RL-v5`:
 **Decision:** Stage 1 (`Malba-178M`) is complete and frozen. Proceeding to **Stage 2**: aligning
 **`Gemma-3-1B-Malba`** (1.0B solver + 178M Malba symbolic verifier = ~1.18B total neuro-symbolic
 system) via MCTS, with external evaluation on GSM8K, MATH-500, ENEM, and BLUEX (USP/FUVEST + UNICAMP).
+
+---
+
+## 2026-12-10 — Stage 2 MCTS architecture (`Gemma-3-1B-Malba`) and Rust engine Increment 1
+
+**Design context & positioning vs. related work.**
+Stage 2 aligns **`Gemma-3-1B-Malba`** via MCTS guided by **`malba-RL-v5` + SymPy**. Unlike
+coupled code-CoT methods such as rStar-Math (Guan et al., 2025, `arXiv:2501.04519`), which
+require the policy itself to emit Python code and train a 7B Process Preference Model, we
+**decouple** natural-language reasoning (`Gemma-3-1B`) from symbolic formalization (`Malba-178M`):
+1. Keeps the solver's output clean, human-legible math (directly usable for Portuguese exams
+   like ENEM/FUVEST/UNICAMP and standalone deployment without Python at inference).
+2. Avoids the capacity interference we empirically measured in Stage 1 (`gemma_3_1b` scored
+   only `20.6%` writing SymPy vs. `malba-RL-v5`'s `66.1%` / `67.0%` answer-stripped).
+
+**Key architectural decisions for MCTS:**
+1. **Value function $V_\theta(s) \in [0, 1]$ (linear Value Head, not text `<|value|>` tokens).**
+   Rather than prompting a 1B model to emit uncalibrated confidence text, we attach a lightweight
+   linear Value Head (`nn.Linear(hidden_size, 1)` + sigmoid) on Gemma's hidden state (AlphaProof /
+   AlphaMath / ReST-MCTS\* style).
+   - **Round 0 (cold start):** pure Monte Carlo rollouts to terminal leaves verified by
+     `malba-RL-v5` + `SympyRewardFn`, backpropagating $z \in \{0, 1\}$ to build empirical
+     step-level $Q_{\text{MCTS}}(s) = W(s) / N(s)$.
+   - **Round 1+:** jointly train Gemma's policy on high-$Q$ winning trajectories/preferences and
+     its Value Head on $Q_{\text{MCTS}}(s)$ so intermediate nodes can be evaluated without full
+     rollouts.
+2. **Terminal leaf verification with `malba-RL-v5` (in-distribution).**
+   Unlike Lean (incremental tactic checker), Malba formalizes complete solutions. We concatenate
+   `root + step_1 + ... + step_T` at terminal leaves and verify via `malba-RL-v5` + `SympyRewardFn`
+   (supporting `k=3` batched majority vote at `4.5 ms` TTFT); MCTS tree branching + backpropagation
+   converts terminal verification into dense step-level credit assignment. (Intermediate prefix
+   checking remains an optional future ablation.)
+3. **Pure-Rust MCTS arena (`rust/`, crate `malba_mcts`) bridged to Python via `pyo3`/`maturin`.**
+   Rust owns the pure tree state machine (flat `Vec<Node>` arena indexed by `NodeId = usize`,
+   no GIL/CUDA callbacks); Python drives batched GPU inference (`Gemma-3-1B` + `malba-RL-v5`).
+   Implemented in 4 small increments:
+   - **Increment 1 (done):** `MctsConfig`, `Node` (including `value_estimate: Option<f64>` for
+     AlphaProof First-Play Urgency `parent.value_estimate - fpu_penalty`), `MctsTree`
+     (`puct_score`, `select_leaf`, `expand`, `backpropagate`), 5/5 `cargo test` unit tests, and
+     a runnable CLI demo (`rust/src/main.rs`).
+   - **Next increments:** (2) batched virtual loss (`select_batch`), (3) path reconstruction and
+     trajectory/preference-pair export, (4) `pyo3` + `maturin` Python bindings.
