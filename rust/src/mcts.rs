@@ -17,6 +17,10 @@ pub struct MctsConfig {
     pub prior_temperature: f64,
     /// Subtracted from parent's Q-value to estimate an unvisited child's Q-value (AlphaProof FPU).
     pub fpu_penalty: f64,
+    /// Number of temporary "pretend losing visits" (reward 0) added per in-flight simulation
+    /// during `select_batch` so parallel GPU picks spread across distinct subtrees
+    /// (Chaslot et al. 2008; Silver et al. 2016).
+    pub virtual_loss: u32,
     /// Hard depth cap (root is depth 0) so search cannot loop forever.
     pub max_depth: u32,
 }
@@ -28,6 +32,7 @@ impl Default for MctsConfig {
             c_base: 19_652.0,
             prior_temperature: 1.0,
             fpu_penalty: 0.1,
+            virtual_loss: 1,
             max_depth: 8,
         }
     }
@@ -52,6 +57,8 @@ pub struct Node {
     pub visits: u32,
     /// Sum of backed-up values `W(s, a)` in `[0, visits]`.
     pub value_sum: f64,
+    /// Number of active GPU simulations currently in flight through this node.
+    pub in_flight: u32,
     /// True when the step emits a Final Answer or reaches `max_depth`.
     pub is_terminal: bool,
     pub depth: u32,
@@ -64,6 +71,21 @@ impl Node {
             None
         } else {
             Some(self.value_sum / self.visits as f64)
+        }
+    }
+
+    /// Effective visit count including virtual loss: `N_eff = N + virtual_loss * in_flight`.
+    pub fn effective_visits(&self, virtual_loss: u32) -> u32 {
+        self.visits + virtual_loss * self.in_flight
+    }
+
+    /// Effective Q-value under virtual loss: `W / N_eff` (in-flight visits contribute 0 to W).
+    pub fn effective_q(&self, virtual_loss: u32) -> Option<f64> {
+        let eff = self.effective_visits(virtual_loss);
+        if eff == 0 {
+            None
+        } else {
+            Some(self.value_sum / eff as f64)
         }
     }
 
@@ -91,6 +113,7 @@ impl MctsTree {
             value_estimate: None,
             visits: 0,
             value_sum: 0.0,
+            in_flight: 0,
             is_terminal: false,
             depth: 0,
         };
@@ -120,23 +143,23 @@ impl MctsTree {
 
     /// Computes the PUCT score of selecting `child_id` from `parent_id`:
     ///
-    /// `Q(s, a) + c(s) * pi^(1/tau)(a | s) * sqrt(sum_b N(s, b)) / (N(s, a) + 1)`
+    /// `Q_eff(s, a) + c(s) * pi^(1/tau)(a | s) * sqrt(sum_b N_eff(s, b)) / (N_eff(s, a) + 1)`
+    ///
+    /// When `in_flight == 0` everywhere, `N_eff == N` and `Q_eff == Q` identically.
     pub fn puct_score(&self, parent_id: NodeId, child_id: NodeId) -> f64 {
+        let vl = self.config.virtual_loss;
         let parent = &self.nodes[parent_id];
         let child = &self.nodes[child_id];
 
-        // Sum of sibling visits (equals parent.visits - 1 once expanded, but summing directly
-        // stays exact even before/between backprop passes).
         let total_child_visits: u32 = parent
             .children
             .iter()
-            .map(|&cid| self.nodes[cid].visits)
+            .map(|&cid| self.nodes[cid].effective_visits(vl))
             .sum();
 
-        // Exploitation term Q(s, a): use empirical search mean W/N if visited, else AlphaProof FPU
-        // using the parent's raw Value Head prediction V_theta(s) minus `fpu_penalty` (falling back
-        // to parent's empirical Q or 0.5 during cold-start Round 0 before a Value Head exists).
-        let q = match child.q_value() {
+        // Exploitation term Q_eff(s, a): use empirical search mean (with virtual loss) if
+        // visited or in-flight, else AlphaProof FPU from parent's Value Head V_theta(s).
+        let q = match child.effective_q(vl) {
             Some(v) => v,
             None => {
                 let parent_v = parent
@@ -152,9 +175,48 @@ impl MctsTree {
         let c = self.exploration_factor(total_child_visits);
         // Use max(1.0) so when all children have 0 visits, priors still break ties cleanly.
         let sqrt_n = (total_child_visits.max(1) as f64).sqrt();
-        let u = c * prior * sqrt_n / (child.visits as f64 + 1.0);
+        let child_eff_visits = child.effective_visits(vl);
+        let u = c * prior * sqrt_n / (child_eff_visits as f64 + 1.0);
 
         q + u
+    }
+
+    /// Marks `leaf_id` and all its ancestors up to root (`0`) as having one more in-flight simulation.
+    pub fn apply_virtual_loss(&mut self, leaf_id: NodeId) {
+        let mut current = Some(leaf_id);
+        while let Some(id) = current {
+            let node = &mut self.nodes[id];
+            node.in_flight += 1;
+            current = node.parent;
+        }
+    }
+
+    /// Reverts one in-flight virtual-loss mark along `leaf_id -> root` (e.g. if a GPU call is cancelled).
+    pub fn revert_virtual_loss(&mut self, leaf_id: NodeId) {
+        let mut current = Some(leaf_id);
+        while let Some(id) = current {
+            let node = &mut self.nodes[id];
+            node.in_flight = node.in_flight.saturating_sub(1);
+            current = node.parent;
+        }
+    }
+
+    /// Batched Phase 1 (Selection with Virtual Loss): selects up to `batch_size` distinct leaves
+    /// so Python can evaluate all of them in a single batched GPU forward pass.
+    ///
+    /// Stops early if PUCT lands on a leaf already chosen in this batch (e.g. when only the
+    /// unexpanded root exists on iteration 0), preventing duplicate expansion in the same batch.
+    pub fn select_batch(&mut self, batch_size: usize) -> Vec<NodeId> {
+        let mut selected = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let leaf = self.select_leaf();
+            if selected.contains(&leaf) {
+                break;
+            }
+            self.apply_virtual_loss(leaf);
+            selected.push(leaf);
+        }
+        selected
     }
 
     /// Phase 1 (Selection): walks from root (`0`) choosing the highest-PUCT child until
@@ -224,6 +286,7 @@ impl MctsTree {
                 value_estimate: None,
                 visits: 0,
                 value_sum: 0.0,
+                in_flight: 0,
                 is_terminal: is_term || child_depth >= max_depth,
                 depth: child_depth,
             });
@@ -235,11 +298,13 @@ impl MctsTree {
     }
 
     /// Phase 3 (Backpropagation): propagates scalar `value` (e.g. `0.0` or `1.0` from Malba + SymPy,
-    /// or a Value Head estimate in `[0, 1]`) from `leaf_id` all the way up to root (`0`).
+    /// or a Value Head estimate in `[0, 1]`) from `leaf_id` all the way up to root (`0`), clearing
+    /// any in-flight virtual loss along the path.
     pub fn backpropagate(&mut self, leaf_id: NodeId, value: f64) {
         let mut current = Some(leaf_id);
         while let Some(id) = current {
             let node = &mut self.nodes[id];
+            node.in_flight = node.in_flight.saturating_sub(1);
             node.visits += 1;
             node.value_sum += value;
             current = node.parent;
@@ -336,5 +401,80 @@ mod tests {
         let mut tree = MctsTree::new("Problem", cfg);
         let c = tree.expand(0, vec!["Step 1".into()], vec![1.0], vec![false], None)[0];
         assert!(tree.node(c).is_terminal);
+    }
+
+    #[test]
+    fn select_batch_on_unexpanded_root_returns_single_root() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        let batch = tree.select_batch(8);
+        assert_eq!(batch, vec![0]);
+        assert_eq!(tree.node(0).in_flight, 1);
+
+        tree.backpropagate(0, 0.5);
+        assert_eq!(tree.node(0).in_flight, 0);
+        assert_eq!(tree.node(0).visits, 1);
+    }
+
+    #[test]
+    fn select_batch_spreads_across_subtrees_via_virtual_loss() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        // Two subtrees (n1, n2) with close priors, each having 2 unvisited leaves.
+        let top = tree.expand(
+            0,
+            vec!["Step 1a".into(), "Step 1b".into()],
+            vec![0.52, 0.48],
+            vec![false, false],
+            Some(0.5),
+        );
+        let (n1, n2) = (top[0], top[1]);
+        let l_n1 = tree.expand(
+            n1,
+            vec!["Step 2a1".into(), "Step 2a2".into()],
+            vec![0.6, 0.4],
+            vec![false, false],
+            Some(0.5),
+        );
+        let l_n2 = tree.expand(
+            n2,
+            vec!["Step 2b1".into(), "Step 2b2".into()],
+            vec![0.6, 0.4],
+            vec![false, false],
+            Some(0.5),
+        );
+
+        let batch = tree.select_batch(2);
+        assert_eq!(batch.len(), 2);
+        // Pick #1 enters subtree n1; virtual loss on n1 steers Pick #2 into subtree n2!
+        assert_eq!(batch[0], l_n1[0]);
+        assert_eq!(batch[1], l_n2[0]);
+        assert_eq!(tree.node(0).in_flight, 2);
+        assert_eq!(tree.node(n1).in_flight, 1);
+        assert_eq!(tree.node(n2).in_flight, 1);
+
+        // Backpropagating both leaves clears every in_flight counter back to 0.
+        tree.backpropagate(batch[0], 0.0);
+        tree.backpropagate(batch[1], 1.0);
+        for node in &tree.nodes {
+            assert_eq!(node.in_flight, 0);
+        }
+        assert_eq!(tree.node(0).visits, 2);
+        assert!((tree.node(0).q_value().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn revert_virtual_loss_restores_clean_state() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        let children = tree.expand(0, vec!["A".into(), "B".into()], vec![0.6, 0.4], vec![false, false], None);
+        let batch = tree.select_batch(2);
+        assert_eq!(batch, children);
+        assert_eq!(tree.node(0).in_flight, 2);
+
+        for leaf in batch {
+            tree.revert_virtual_loss(leaf);
+        }
+        for node in &tree.nodes {
+            assert_eq!(node.in_flight, 0);
+            assert_eq!(node.visits, 0);
+        }
     }
 }
