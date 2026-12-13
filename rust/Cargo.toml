@@ -3,4 +3,13 @@ name = "malba_mcts"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "malba_mcts"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
 [dependencies]
+pyo3 = { version = "0.24", features = ["extension-module"], optional = true }

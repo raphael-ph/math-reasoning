@@ -67,5 +67,9 @@ endif
 run-arena:
 	uv run -m scripts.run_arena $(if $(MODELS),--models $(MODELS),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(SAMPLES),--num-samples $(SAMPLES),) $(if $(STRIP_ANSWER),--strip-answer,) $(if $(FOURBIT),--load-in-4bit,)
 
+# --- Rust MCTS Extension (PyO3 + maturin) ---
+build-mcts:
+	uv run maturin develop --release --manifest-path rust/Cargo.toml
+
 mlflow-ui:
 	mlflow ui --backend-store-uri sqlite:///mlruns.db --port 5000
