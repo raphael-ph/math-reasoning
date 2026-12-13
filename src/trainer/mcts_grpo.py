@@ -5,7 +5,7 @@ Reuses our Stage 1 `src/trainer/grpo_math.py` (`group_advantages`, chunked fp32
 sibling groups exported by the native Rust `malba_mcts.MctsTree`, jointly trained with
 an AlphaProof/AlphaZero-style Value Head (`F.binary_cross_entropy(V_theta(s), Q_mcts)`).
 
-Full-parameter fine-tuning (NO LoRA) via `Adafactor` (Shazeer & Stern, ICML 2018) with
+Full-parameter fine-tuning via `Adafactor` (Shazeer & Stern, ICML 2018) with
 gradient checkpointing so `Gemma-3-1B` (bf16) + frozen `ref_backbone` (bf16) + fused
 `Malba-RL-v5` (350 MB) fit comfortably on a single 16 GB GPU.
 """
