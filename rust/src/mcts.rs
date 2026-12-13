@@ -6,6 +6,41 @@
 /// Index of a node inside [`MctsTree::nodes`]. Root is always `0`.
 pub type NodeId = usize;
 
+/// Best verified terminal reasoning path extracted from a finished MCTS tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trajectory {
+    pub leaf_id: NodeId,
+    /// Reasoning steps only (`step_1 .. step_T`, excluding root's problem statement).
+    pub steps: Vec<String>,
+    pub q_value: f64,
+    pub visits: u32,
+}
+
+/// Empirical MCTS value target for training Gemma's linear Value Head `V_theta(s)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueTarget {
+    pub node_id: NodeId,
+    /// Full path `[problem, step_1, ..., step_t]`.
+    pub path_steps: Vec<String>,
+    pub q_value: f64,
+    pub visits: u32,
+    /// Gemma's pre-search Value Head estimate (if recorded at expansion) for calibration diagnostics.
+    pub value_estimate: Option<f64>,
+}
+
+/// Step-level GRPO group harvested from an expanded parent node's visited sibling children.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrpoGroup {
+    pub parent_id: NodeId,
+    /// Shared prompt prefix `[problem, step_1, ..., step_t]`.
+    pub prefix_steps: Vec<String>,
+    /// Visited sibling candidate steps `[a_1, ..., a_K]`.
+    pub candidate_steps: Vec<String>,
+    /// Empirical MCTS Q-values `[Q(s, a_1), ..., Q(s, a_K)]` used as GRPO group rewards.
+    pub q_values: Vec<f64>,
+    pub visits: Vec<u32>,
+}
+
 /// Hyperparameters controlling PUCT exploration and First-Play Urgency (FPU).
 #[derive(Debug, Clone)]
 pub struct MctsConfig {
@@ -310,6 +345,132 @@ impl MctsTree {
             current = node.parent;
         }
     }
+
+    // --- Increment 3: Path Reconstruction & Training-Data Export ---
+
+    /// Walks parent pointers from `node_id` back to root (`0`) and returns `[0, ..., node_id]`.
+    pub fn get_path_ids(&self, node_id: NodeId) -> Vec<NodeId> {
+        let mut path = Vec::new();
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            path.push(id);
+            current = self.nodes[id].parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Returns `[problem, step_1, ..., step_t]` along the path from root (`0`) to `node_id`.
+    pub fn get_path_steps(&self, node_id: NodeId) -> Vec<String> {
+        self.get_path_ids(node_id)
+            .into_iter()
+            .map(|id| self.nodes[id].step_text.clone())
+            .collect()
+    }
+
+    /// Joins ONLY the reasoning steps (`step_1 .. step_t`, skipping root's problem statement)
+    /// with `sep` — matching `Malba-RL-v5`'s informal-CoT-only input distribution.
+    pub fn get_solution_text(&self, node_id: NodeId, sep: &str) -> String {
+        let ids = self.get_path_ids(node_id);
+        ids.into_iter()
+            .skip(1) // skip root (id == 0), which holds the problem statement
+            .map(|id| self.nodes[id].step_text.as_str())
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
+
+    /// Picks the visited terminal leaf with the highest empirical `Q`, breaking ties by `visits`.
+    pub fn best_terminal_path(&self) -> Option<Trajectory> {
+        let best = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_terminal && n.visits > 0)
+            .max_by(|a, b| {
+                let qa = a.q_value().unwrap_or(0.0);
+                let qb = b.q_value().unwrap_or(0.0);
+                qa.total_cmp(&qb).then_with(|| a.visits.cmp(&b.visits))
+            })?;
+
+        let steps = self
+            .get_path_ids(best.id)
+            .into_iter()
+            .skip(1)
+            .map(|id| self.nodes[id].step_text.clone())
+            .collect();
+
+        Some(Trajectory {
+            leaf_id: best.id,
+            steps,
+            q_value: best.q_value().unwrap_or(0.0),
+            visits: best.visits,
+        })
+    }
+
+    /// Exports every node with `visits >= min_visits` as a Value Head training target.
+    pub fn export_value_targets(&self, min_visits: u32) -> Vec<ValueTarget> {
+        let min_v = min_visits.max(1);
+        self.nodes
+            .iter()
+            .filter(|n| n.visits >= min_v)
+            .map(|n| ValueTarget {
+                node_id: n.id,
+                path_steps: self.get_path_steps(n.id),
+                q_value: n.q_value().unwrap_or(0.0),
+                visits: n.visits,
+                value_estimate: n.value_estimate,
+            })
+            .collect()
+    }
+
+    /// Harvests step-level GRPO groups from every expanded parent node whose visited children
+    /// have `len >= 2` and `std(q_values) >= min_q_std` (dropping zero-variance groups in Rust).
+    pub fn export_grpo_groups(&self, min_visits: u32, min_q_std: f64) -> Vec<GrpoGroup> {
+        let min_v = min_visits.max(1);
+        let mut groups = Vec::new();
+
+        for parent in &self.nodes {
+            if parent.children.len() < 2 {
+                continue;
+            }
+
+            let mut candidate_steps = Vec::new();
+            let mut q_values = Vec::new();
+            let mut visits = Vec::new();
+
+            for &cid in &parent.children {
+                let child = &self.nodes[cid];
+                if child.visits >= min_v {
+                    candidate_steps.push(child.step_text.clone());
+                    q_values.push(child.q_value().unwrap_or(0.0));
+                    visits.push(child.visits);
+                }
+            }
+
+            if candidate_steps.len() < 2 {
+                continue;
+            }
+
+            let mean = q_values.iter().sum::<f64>() / q_values.len() as f64;
+            let var = q_values
+                .iter()
+                .map(|q| (q - mean).powi(2))
+                .sum::<f64>()
+                / q_values.len() as f64;
+            let std = var.sqrt();
+
+            if std >= min_q_std {
+                groups.push(GrpoGroup {
+                    parent_id: parent.id,
+                    prefix_steps: self.get_path_steps(parent.id),
+                    candidate_steps,
+                    q_values,
+                    visits,
+                });
+            }
+        }
+
+        groups
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +637,93 @@ mod tests {
             assert_eq!(node.in_flight, 0);
             assert_eq!(node.visits, 0);
         }
+    }
+
+    #[test]
+    fn path_reconstruction_and_solution_text_skips_root() {
+        let mut tree = MctsTree::new("What is 3 * 6 + 2?", MctsConfig::default());
+        let s1 = tree.expand(0, vec!["Step 1: 3 * 6 = 18.".into()], vec![1.0], vec![false], None)[0];
+        let s2 = tree.expand(s1, vec!["Step 2: 18 + 2 = 20.".into()], vec![1.0], vec![true], None)[0];
+
+        assert_eq!(tree.get_path_ids(s2), vec![0, s1, s2]);
+        assert_eq!(
+            tree.get_path_steps(s2),
+            vec!["What is 3 * 6 + 2?", "Step 1: 3 * 6 = 18.", "Step 2: 18 + 2 = 20."]
+        );
+        assert_eq!(
+            tree.get_solution_text(s2, "\n"),
+            "Step 1: 3 * 6 = 18.\nStep 2: 18 + 2 = 20."
+        );
+        assert_eq!(tree.get_solution_text(0, "\n"), "");
+    }
+
+    #[test]
+    fn best_terminal_path_picks_highest_q_and_breaks_ties_by_visits() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        let leaves = tree.expand(
+            0,
+            vec!["Bad".into(), "Good A".into(), "Good B".into()],
+            vec![0.3, 0.3, 0.4],
+            vec![true, true, true],
+            None,
+        );
+        // Unvisited -> None
+        assert!(tree.best_terminal_path().is_none());
+
+        tree.backpropagate(leaves[0], 0.0);
+        tree.backpropagate(leaves[1], 1.0); // Q=1.0, visits=1
+        tree.backpropagate(leaves[2], 1.0);
+        tree.backpropagate(leaves[2], 1.0); // Q=1.0, visits=2 (tie-breaker winner!)
+
+        let best = tree.best_terminal_path().expect("should find best terminal");
+        assert_eq!(best.leaf_id, leaves[2]);
+        assert_eq!(best.steps, vec!["Good B"]);
+        assert!((best.q_value - 1.0).abs() < 1e-9);
+        assert_eq!(best.visits, 2);
+    }
+
+    #[test]
+    fn export_value_targets_filters_by_min_visits() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        let children = tree.expand(0, vec!["A".into(), "B".into()], vec![0.5, 0.5], vec![true, true], Some(0.5));
+        tree.backpropagate(children[0], 1.0);
+        tree.backpropagate(children[0], 1.0); // visits=2
+        tree.backpropagate(children[1], 0.0); // visits=1
+
+        let targets = tree.export_value_targets(2);
+        let ids: Vec<NodeId> = targets.iter().map(|t| t.node_id).collect();
+        // Root (visits=3) and children[0] (visits=2) pass; children[1] (visits=1) is filtered out.
+        assert_eq!(ids, vec![0, children[0]]);
+        assert_eq!(targets[0].value_estimate, Some(0.5));
+    }
+
+    #[test]
+    fn export_grpo_groups_keeps_informative_parents_and_drops_zero_variance() {
+        let mut tree = MctsTree::new("Problem", MctsConfig::default());
+        let top = tree.expand(
+            0,
+            vec!["Good branch".into(), "Bad branch".into()],
+            vec![0.5, 0.5],
+            vec![false, false],
+            None,
+        );
+        // Under Good branch: two children that BOTH get 1.0 -> std == 0 -> must be dropped!
+        let good_kids = tree.expand(top[0], vec!["G1".into(), "G2".into()], vec![0.5, 0.5], vec![true, true], None);
+        // Under Bad branch: two children that get 0.0 and 0.0 -> std == 0 -> must be dropped!
+        let bad_kids = tree.expand(top[1], vec!["B1".into(), "B2".into()], vec![0.5, 0.5], vec![true, true], None);
+
+        tree.backpropagate(good_kids[0], 1.0);
+        tree.backpropagate(good_kids[1], 1.0);
+        tree.backpropagate(bad_kids[0], 0.0);
+        tree.backpropagate(bad_kids[1], 0.0);
+
+        // Only root (0) has non-zero sibling variance: Good branch Q=1.0 vs Bad branch Q=0.0 (std=0.5).
+        let groups = tree.export_grpo_groups(2, 0.1);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].parent_id, 0);
+        assert_eq!(groups[0].prefix_steps, vec!["Problem"]);
+        assert_eq!(groups[0].candidate_steps, vec!["Good branch", "Bad branch"]);
+        assert_eq!(groups[0].q_values, vec![1.0, 0.0]);
+        assert_eq!(groups[0].visits, vec![2, 2]);
     }
 }

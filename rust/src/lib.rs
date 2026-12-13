@@ -1,3 +1,3 @@
 pub mod mcts;
 
-pub use mcts::{MctsConfig, MctsTree, Node, NodeId};
+pub use mcts::{GrpoGroup, MctsConfig, MctsTree, Node, NodeId, Trajectory, ValueTarget};
