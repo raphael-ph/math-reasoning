@@ -1,0 +1,42 @@
+{
+  "corpus": "gemma_stage2",
+  "train_dataset": "openai/gsm8k[train] + DigitalLearningGmbH/MATH-lighteval[train]",
+  "train_split": "train",
+  "train_rows": 14973,
+  "ngram_n": 4,
+  "jaccard_threshold": 0.6,
+  "results": [
+    {
+      "benchmark": "GSM8K (test)",
+      "total": 1319,
+      "exact_matches": 0,
+      "near_duplicates": 0,
+      "near_duplicate_pct": 0.0,
+      "error": null
+    },
+    {
+      "benchmark": "MATH-500",
+      "total": 500,
+      "exact_matches": 1,
+      "near_duplicates": 17,
+      "near_duplicate_pct": 3.4,
+      "error": null
+    },
+    {
+      "benchmark": "ENEM Challenge",
+      "total": 1432,
+      "exact_matches": 0,
+      "near_duplicates": 0,
+      "near_duplicate_pct": 0.0,
+      "error": null
+    },
+    {
+      "benchmark": "BLUEX (USP/FUVEST + UNICAMP)",
+      "total": 230,
+      "exact_matches": 0,
+      "near_duplicates": 0,
+      "near_duplicate_pct": 0.0,
+      "error": null
+    }
+  ]
+}

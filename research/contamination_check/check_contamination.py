@@ -40,6 +40,12 @@ TRAIN_DATASET_ID = "tfshaman/metamath_sympy_v1"
 TRAIN_SPLIT = "train"
 TRAIN_QUESTION_COLUMN = "question"  # the clean question text, not the CoT `answer` column
 
+# Stage 2 (Gemma-3-1B-Malba) canonical training corpus: GSM8K-train + MATH-train.
+GEMMA_STAGE2_SOURCES: list[tuple[str, Optional[str], str, str]] = [
+    ("openai/gsm8k", "main", "train", "question"),
+    ("DigitalLearningGmbH/MATH-lighteval", None, "train", "problem"),
+]
+
 
 @dataclass
 class BenchmarkSpec:
@@ -248,6 +254,12 @@ def check_benchmark(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--corpus",
+        choices=["metamath", "gemma_stage2"],
+        default="metamath",
+        help="Training corpus preset: 'metamath' (Stage 1 Malba) or 'gemma_stage2' (GSM8K-train + MATH-train)",
+    )
     parser.add_argument("--train-dataset", default=TRAIN_DATASET_ID)
     parser.add_argument("--train-split", default=TRAIN_SPLIT)
     parser.add_argument("--train-column", default=TRAIN_QUESTION_COLUMN)
@@ -257,18 +269,31 @@ def main():
     parser.add_argument("--threshold", type=float, default=0.6, help="Jaccard similarity threshold to flag a near-duplicate")
     parser.add_argument("--max-doc-frequency", type=float, default=0.05,
                          help="Words appearing in more than this fraction of training rows are excluded from the blocking index")
-    parser.add_argument("--output-dir", default=str(Path(__file__).parent / "results"))
+    parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
-    output_dir = Path(args.output_dir)
+    default_out = Path(__file__).parent / ("results/gemma_stage2" if args.corpus == "gemma_stage2" else "results")
+    output_dir = Path(args.output_dir) if args.output_dir else default_out
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Loading training corpus: {args.train_dataset} [{args.train_split}] ...")
-    train_ds = load_dataset(args.train_dataset, split=args.train_split)
-    train_questions = train_ds[args.train_column]
+    train_questions: list[str] = []
+    if args.corpus == "gemma_stage2":
+        corpus_label = " + ".join(f"{repo}[{split}]" for repo, _, split, _ in GEMMA_STAGE2_SOURCES)
+        for repo, cfg, split, col in GEMMA_STAGE2_SOURCES:
+            print(f"Loading training source: {repo} ({cfg or 'default'} / {split}) ...")
+            ds = load_dataset(repo, cfg, split=split) if cfg else load_dataset(repo, split=split)
+            qs = list(ds[col])
+            print(f"  {len(qs):,} questions loaded from {repo}")
+            train_questions.extend(qs)
+    else:
+        corpus_label = args.train_dataset
+        print(f"Loading training corpus: {args.train_dataset} [{args.train_split}] ...")
+        train_ds = load_dataset(args.train_dataset, split=args.train_split)
+        train_questions = list(train_ds[args.train_column])
+
     train_norms = [normalize(q) for q in train_questions]
     train_exact_set = set(train_norms)
-    print(f"  {len(train_norms):,} training questions loaded")
+    print(f"  {len(train_norms):,} total training questions loaded")
 
     print("Building inverted (rare-word) index for near-duplicate candidate lookup ...")
     index = build_rare_word_index(train_norms, max_doc_frequency=args.max_doc_frequency)
@@ -299,7 +324,8 @@ def main():
     summary_path = output_dir / "summary.json"
     with open(summary_path, "w") as f:
         json.dump({
-            "train_dataset": args.train_dataset,
+            "corpus": args.corpus,
+            "train_dataset": corpus_label,
             "train_split": args.train_split,
             "train_rows": len(train_norms),
             "ngram_n": args.ngram_n,
