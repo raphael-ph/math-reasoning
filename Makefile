@@ -71,5 +71,9 @@ run-arena:
 build-mcts:
 	uv run maturin develop --release --manifest-path rust/Cargo.toml
 
+# --- Stage 2: Gemma-3-1B-Malba Dataset ---
+prepare-gemma-dataset:
+	uv run -m src.preprocessing.prepare_gemma_dataset
+
 mlflow-ui:
 	mlflow ui --backend-store-uri sqlite:///mlruns.db --port 5000
