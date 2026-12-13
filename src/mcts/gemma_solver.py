@@ -176,25 +176,30 @@ class GemmaPolicyValue(nn.Module):
         return torch.sigmoid(logits)
 
     @torch.no_grad()
-    def expand_step(
+    def expand_steps_batch(
         self,
-        path_steps: List[str],
+        paths_batch: List[List[str]],
         num_candidates: int = 4,
         max_step_tokens: int = 128,
         temperature: float = 0.8,
         top_p: float = 0.95,
         use_value_head: bool = False,
-    ) -> StepExpansion:
-        """Generates `K` candidate next reasoning steps + normalized priors + optional `V_theta(s)`."""
+    ) -> List[StepExpansion]:
+        """Batched GPU expansion: expands `B` MCTS leaves simultaneously in ONE `generate()` call
+        (`B * K` sequences in parallel) and ONE `predict_value()` forward pass."""
+        if not paths_batch:
+            return []
+
         self.eval()
-        prompt = build_step_prompt(self.tokenizer, path_steps)
-        inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device_str)
+        self.tokenizer.padding_side = "left"
+        prompts = [build_step_prompt(self.tokenizer, path_steps) for path_steps in paths_batch]
+        inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device_str)
         prompt_len = int(inputs["input_ids"].shape[1])
 
-        value_est: Optional[float] = None
+        value_ests: List[Optional[float]] = [None] * len(paths_batch)
         if use_value_head:
             val_tensor = self.predict_value(inputs["input_ids"], inputs["attention_mask"])
-            value_est = float(val_tensor[0].item())
+            value_ests = [float(v.item()) for v in val_tensor]
 
         gen_out = self.backbone.generate(
             **inputs,
@@ -222,49 +227,77 @@ class GemmaPolicyValue(nn.Module):
         )
         pad_id = self.tokenizer.pad_token_id
 
-        raw_steps: List[str] = []
-        raw_lps: List[float] = []
-        raw_terms: List[bool] = []
-        total_rollout_tokens = 0
+        results: List[StepExpansion] = []
+        for b in range(len(paths_batch)):
+            raw_steps: List[str] = []
+            raw_lps: List[float] = []
+            raw_terms: List[bool] = []
+            leaf_rollout_tokens = 0
 
-        for idx in range(num_candidates):
-            gen_ids = gen_out.sequences[idx, prompt_len:].tolist()
-            trimmed_ids: List[int] = []
-            hit_eos = False
-            for tid in gen_ids:
-                if tid in eos_ids:
-                    hit_eos = True
-                    break
-                if tid == pad_id:
-                    break
-                trimmed_ids.append(tid)
+            row_start = b * num_candidates
+            for offset in range(num_candidates):
+                idx = row_start + offset
+                gen_ids = gen_out.sequences[idx, prompt_len:].tolist()
+                trimmed_ids: List[int] = []
+                hit_eos = False
+                for tid in gen_ids:
+                    if tid in eos_ids:
+                        hit_eos = True
+                        break
+                    if tid == pad_id:
+                        break
+                    trimmed_ids.append(tid)
 
-            n_toks = len(trimmed_ids)
-            total_rollout_tokens += n_toks
-            if n_toks == 0:
-                continue
+                n_toks = len(trimmed_ids)
+                leaf_rollout_tokens += n_toks
+                if n_toks == 0:
+                    continue
 
-            decoded = self.tokenizer.decode(trimmed_ids, skip_special_tokens=True).strip()
-            full_step = f"<step>{decoded}"
-            if "</step>" not in full_step.lower() and "</answer>" not in full_step.lower():
-                full_step = f"{full_step}</step>"
+                decoded = self.tokenizer.decode(trimmed_ids, skip_special_tokens=True).strip()
+                full_step = f"<step>{decoded}"
+                if "</step>" not in full_step.lower() and "</answer>" not in full_step.lower():
+                    full_step = f"{full_step}</step>"
 
-            lp_slice = trans_scores[idx, :n_toks]
-            finite_mask = torch.isfinite(lp_slice)
-            avg_lp = float(lp_slice[finite_mask].mean().item()) if finite_mask.any() else -5.0
+                lp_slice = trans_scores[idx, :n_toks]
+                finite_mask = torch.isfinite(lp_slice)
+                avg_lp = float(lp_slice[finite_mask].mean().item()) if finite_mask.any() else -5.0
 
-            raw_steps.append(full_step)
-            raw_lps.append(avg_lp)
-            raw_terms.append(is_terminal_step(full_step, hit_eos))
+                raw_steps.append(full_step)
+                raw_lps.append(avg_lp)
+                raw_terms.append(is_terminal_step(full_step, hit_eos))
 
-        steps, priors, terminals = merge_duplicate_candidates(raw_steps, raw_lps, raw_terms)
-        return StepExpansion(
-            steps=steps,
-            priors=priors,
-            terminals=terminals,
-            value_estimate=value_est,
-            rollout_tokens=total_rollout_tokens,
-        )
+            steps, priors, terminals = merge_duplicate_candidates(raw_steps, raw_lps, raw_terms)
+            results.append(
+                StepExpansion(
+                    steps=steps,
+                    priors=priors,
+                    terminals=terminals,
+                    value_estimate=value_ests[b],
+                    rollout_tokens=leaf_rollout_tokens,
+                )
+            )
+
+        return results
+
+    @torch.no_grad()
+    def expand_step(
+        self,
+        path_steps: List[str],
+        num_candidates: int = 4,
+        max_step_tokens: int = 128,
+        temperature: float = 0.8,
+        top_p: float = 0.95,
+        use_value_head: bool = False,
+    ) -> StepExpansion:
+        """Single-leaf convenience wrapper around `expand_steps_batch`."""
+        return self.expand_steps_batch(
+            [path_steps],
+            num_candidates=num_candidates,
+            max_step_tokens=max_step_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            use_value_head=use_value_head,
+        )[0]
 
     def save_checkpoint(self, save_dir: Path) -> None:
         save_dir.mkdir(parents=True, exist_ok=True)

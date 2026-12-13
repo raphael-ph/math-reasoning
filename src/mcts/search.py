@@ -93,70 +93,91 @@ def run_mcts_search(
         if not leaves:
             break
 
+        terminal_leaves: List[int] = []
+        expand_leaves: List[int] = []
         for leaf_id in leaves:
-            node = tree.node(leaf_id)
-
-            if node.is_terminal:
-                sol_text = tree.get_solution_text(leaf_id, "\n")
-                ver = verifier.verify_solution(
-                    sol_text,
-                    expected_answer=expected_answer,
-                    num_samples=cfg.malba_samples,
-                )
-                verifications.append(ver)
-                n_terminal_verifications += 1
-                if ver.reward >= 1.0:
-                    n_verified_correct += 1
-                tree.backpropagate(leaf_id, ver.reward)
-                continue
-
-            # Non-terminal leaf -> expand K candidate next steps with Gemma.
-            path_steps = tree.get_path_steps(leaf_id)
-            exp = solver.expand_step(
-                path_steps=path_steps,
-                num_candidates=cfg.num_candidates,
-                max_step_tokens=cfg.max_step_tokens,
-                temperature=cfg.temperature,
-                top_p=cfg.top_p,
-                use_value_head=cfg.use_value_head,
-            )
-            rollout_tokens += exp.rollout_tokens
-
-            if not exp.steps:
-                # Empty generation fallback -> treat as failed branch so search moves on.
-                tree.backpropagate(leaf_id, 0.0)
-                continue
-
-            child_ids = tree.expand(
-                leaf_id,
-                exp.steps,
-                exp.priors,
-                exp.terminals,
-                value_estimate=exp.value_estimate,
-            )
-            n_expansions += 1
-
-            if cfg.use_value_head and exp.value_estimate is not None:
-                # AlphaZero / AlphaProof style: backprop Value Head prediction immediately.
-                tree.backpropagate(leaf_id, exp.value_estimate)
+            if tree.node(leaf_id).is_terminal:
+                terminal_leaves.append(leaf_id)
             else:
-                # Cold-start Round 0 (no trained Value Head yet): clear virtual loss on parent,
-                # and immediately verify any newly spawned terminal children with Malba + SymPy
-                # so real symbolic rewards flow up the tree right away.
-                tree.revert_virtual_loss(leaf_id)
-                for cid in child_ids:
-                    if tree.node(cid).is_terminal:
-                        sol_text = tree.get_solution_text(cid, "\n")
-                        ver = verifier.verify_solution(
-                            sol_text,
-                            expected_answer=expected_answer,
-                            num_samples=cfg.malba_samples,
-                        )
-                        verifications.append(ver)
-                        n_terminal_verifications += 1
-                        if ver.reward >= 1.0:
-                            n_verified_correct += 1
-                        tree.backpropagate(cid, ver.reward)
+                expand_leaves.append(leaf_id)
+
+        # 1. Verify any selected terminal leaves with Malba + SymPy.
+        for leaf_id in terminal_leaves:
+            sol_text = tree.get_solution_text(leaf_id, "\n")
+            ver = verifier.verify_solution(
+                sol_text,
+                expected_answer=expected_answer,
+                num_samples=cfg.malba_samples,
+            )
+            verifications.append(ver)
+            n_terminal_verifications += 1
+            if ver.reward >= 1.0:
+                n_verified_correct += 1
+            tree.backpropagate(leaf_id, ver.reward)
+
+        # 2. Expand ALL non-terminal leaves from this virtual-loss batch in ONE GPU call.
+        if expand_leaves:
+            paths_batch = [tree.get_path_steps(lid) for lid in expand_leaves]
+            if hasattr(solver, "expand_steps_batch"):
+                expansions = solver.expand_steps_batch(
+                    paths_batch=paths_batch,
+                    num_candidates=cfg.num_candidates,
+                    max_step_tokens=cfg.max_step_tokens,
+                    temperature=cfg.temperature,
+                    top_p=cfg.top_p,
+                    use_value_head=cfg.use_value_head,
+                )
+            else:
+                expansions = [
+                    solver.expand_step(
+                        path_steps=p,
+                        num_candidates=cfg.num_candidates,
+                        max_step_tokens=cfg.max_step_tokens,
+                        temperature=cfg.temperature,
+                        top_p=cfg.top_p,
+                        use_value_head=cfg.use_value_head,
+                    )
+                    for p in paths_batch
+                ]
+
+            for leaf_id, exp in zip(expand_leaves, expansions):
+                rollout_tokens += exp.rollout_tokens
+
+                if not exp.steps:
+                    # Empty generation fallback -> treat as failed branch so search moves on.
+                    tree.backpropagate(leaf_id, 0.0)
+                    continue
+
+                child_ids = tree.expand(
+                    leaf_id,
+                    exp.steps,
+                    exp.priors,
+                    exp.terminals,
+                    value_estimate=exp.value_estimate,
+                )
+                n_expansions += 1
+
+                if cfg.use_value_head and exp.value_estimate is not None:
+                    # AlphaZero / AlphaProof style: backprop Value Head prediction immediately.
+                    tree.backpropagate(leaf_id, exp.value_estimate)
+                else:
+                    # Cold-start Round 0 (no trained Value Head yet): clear virtual loss on parent,
+                    # and immediately verify any newly spawned terminal children with Malba + SymPy
+                    # so real symbolic rewards flow up the tree right away.
+                    tree.revert_virtual_loss(leaf_id)
+                    for cid in child_ids:
+                        if tree.node(cid).is_terminal:
+                            sol_text = tree.get_solution_text(cid, "\n")
+                            ver = verifier.verify_solution(
+                                sol_text,
+                                expected_answer=expected_answer,
+                                num_samples=cfg.malba_samples,
+                            )
+                            verifications.append(ver)
+                            n_terminal_verifications += 1
+                            if ver.reward >= 1.0:
+                                n_verified_correct += 1
+                            tree.backpropagate(cid, ver.reward)
 
     return SearchResult(
         tree=tree,

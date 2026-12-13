@@ -114,6 +114,38 @@ class TestMctsSearch(unittest.TestCase):
         self.assertEqual(sorted(res.grpo_groups[0].q_values), [0.0, 1.0])
         self.assertTrue(len(res.value_targets) >= 3)
 
+    def test_batched_gpu_expansion_groups_virtual_loss_leaves(self):
+        """Verifies `run_mcts_search` sends multiple virtual-loss leaves in ONE `expand_steps_batch` call."""
+        base_solver = _MockGemmaSolver()
+        batch_sizes_seen: List[int] = []
+
+        class _BatchedMockSolver:
+            def expand_steps_batch(self, paths_batch, **kwargs):
+                batch_sizes_seen.append(len(paths_batch))
+                return [base_solver.expand_step(p, **kwargs) for p in paths_batch]
+
+        verifier = MalbaVerifier(
+            num_samples=1,
+            generate_fn=lambda cot, k: [_GOOD_SYMPY if "18" in cot else _BAD_SYMPY] * k,
+        )
+        cfg = SearchConfig(
+            num_batches=4,
+            batch_size=2,
+            num_candidates=2,
+            max_depth=4,
+            use_value_head=False,
+        )
+        res = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=_BatchedMockSolver(),
+            verifier=verifier,
+            expected_answer=26.0,
+            config=cfg,
+        )
+        # Batch 1 expands root (1 leaf); Batch 2 expands BOTH depth-1 children in ONE batched call (2 leaves)!
+        self.assertIn(2, batch_sizes_seen)
+        self.assertEqual(res.best_trajectory.q_value, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
