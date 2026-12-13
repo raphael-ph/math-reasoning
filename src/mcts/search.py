@@ -1,0 +1,171 @@
+"""Batched Virtual-Loss MCTS search driver combining Rust `malba_mcts`, `GemmaPolicyValue`,
+and `MalbaVerifier` (`Malba-RL-v5` + SymPy).
+"""
+from typing import Any, List, Optional, Protocol
+
+import malba_mcts
+from pydantic import BaseModel, ConfigDict, Field
+
+from .gemma_solver import StepExpansion
+from .malba_verifier import VerificationResult
+
+
+class StepSolver(Protocol):
+    """Minimal protocol satisfied by `GemmaPolicyValue` (and lightweight mocks in unit tests)."""
+
+    def expand_step(
+        self,
+        path_steps: List[str],
+        num_candidates: int = 4,
+        max_step_tokens: int = 128,
+        temperature: float = 0.8,
+        top_p: float = 0.95,
+        use_value_head: bool = False,
+    ) -> StepExpansion: ...
+
+
+class LeafVerifier(Protocol):
+    """Minimal protocol satisfied by `MalbaVerifier` (and mocks in unit tests)."""
+
+    def verify_solution(
+        self,
+        solution_text: str,
+        expected_answer: Optional[float] = None,
+        num_samples: Optional[int] = None,
+    ) -> VerificationResult: ...
+
+
+class SearchConfig(BaseModel):
+    num_batches: int = 8          # number of `select_batch` rounds per problem
+    batch_size: int = 4           # leaves selected per batch via virtual loss
+    num_candidates: int = 4       # K candidate next steps sampled per expansion
+    max_step_tokens: int = 128
+    temperature: float = 0.8
+    top_p: float = 0.95
+    max_depth: int = 6
+    c_init: float = 1.25
+    virtual_loss: int = 1
+    use_value_head: bool = False  # False in cold-start Round 0; True once Value Head is trained
+    min_visits_grpo: int = 2
+    min_q_std_grpo: float = 0.05
+    min_visits_value: int = 2
+    malba_samples: Optional[int] = None
+
+
+class SearchResult(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    tree: Any
+    best_trajectory: Optional[Any] = None
+    grpo_groups: List[Any] = Field(default_factory=list)
+    value_targets: List[Any] = Field(default_factory=list)
+    rollout_tokens: int = 0
+    n_expansions: int = 0
+    n_terminal_verifications: int = 0
+    n_verified_correct: int = 0
+    verifications: List[VerificationResult] = Field(default_factory=list)
+
+
+def run_mcts_search(
+    question: str,
+    solver: StepSolver,
+    verifier: LeafVerifier,
+    expected_answer: Optional[float] = None,
+    config: Optional[SearchConfig] = None,
+) -> SearchResult:
+    """Runs batched virtual-loss MCTS on a single math problem and exports GRPO + Value Head data."""
+    cfg = config or SearchConfig()
+    mcts_cfg = malba_mcts.MctsConfig(
+        c_init=cfg.c_init,
+        virtual_loss=cfg.virtual_loss,
+        max_depth=cfg.max_depth,
+    )
+    tree = malba_mcts.MctsTree(question, mcts_cfg)
+
+    rollout_tokens = 0
+    n_expansions = 0
+    n_terminal_verifications = 0
+    n_verified_correct = 0
+    verifications: List[VerificationResult] = []
+
+    for _ in range(cfg.num_batches):
+        leaves = tree.select_batch(cfg.batch_size)
+        if not leaves:
+            break
+
+        for leaf_id in leaves:
+            node = tree.node(leaf_id)
+
+            if node.is_terminal:
+                sol_text = tree.get_solution_text(leaf_id, "\n")
+                ver = verifier.verify_solution(
+                    sol_text,
+                    expected_answer=expected_answer,
+                    num_samples=cfg.malba_samples,
+                )
+                verifications.append(ver)
+                n_terminal_verifications += 1
+                if ver.reward >= 1.0:
+                    n_verified_correct += 1
+                tree.backpropagate(leaf_id, ver.reward)
+                continue
+
+            # Non-terminal leaf -> expand K candidate next steps with Gemma.
+            path_steps = tree.get_path_steps(leaf_id)
+            exp = solver.expand_step(
+                path_steps=path_steps,
+                num_candidates=cfg.num_candidates,
+                max_step_tokens=cfg.max_step_tokens,
+                temperature=cfg.temperature,
+                top_p=cfg.top_p,
+                use_value_head=cfg.use_value_head,
+            )
+            rollout_tokens += exp.rollout_tokens
+
+            if not exp.steps:
+                # Empty generation fallback -> treat as failed branch so search moves on.
+                tree.backpropagate(leaf_id, 0.0)
+                continue
+
+            child_ids = tree.expand(
+                leaf_id,
+                exp.steps,
+                exp.priors,
+                exp.terminals,
+                value_estimate=exp.value_estimate,
+            )
+            n_expansions += 1
+
+            if cfg.use_value_head and exp.value_estimate is not None:
+                # AlphaZero / AlphaProof style: backprop Value Head prediction immediately.
+                tree.backpropagate(leaf_id, exp.value_estimate)
+            else:
+                # Cold-start Round 0 (no trained Value Head yet): clear virtual loss on parent,
+                # and immediately verify any newly spawned terminal children with Malba + SymPy
+                # so real symbolic rewards flow up the tree right away.
+                tree.revert_virtual_loss(leaf_id)
+                for cid in child_ids:
+                    if tree.node(cid).is_terminal:
+                        sol_text = tree.get_solution_text(cid, "\n")
+                        ver = verifier.verify_solution(
+                            sol_text,
+                            expected_answer=expected_answer,
+                            num_samples=cfg.malba_samples,
+                        )
+                        verifications.append(ver)
+                        n_terminal_verifications += 1
+                        if ver.reward >= 1.0:
+                            n_verified_correct += 1
+                        tree.backpropagate(cid, ver.reward)
+
+    return SearchResult(
+        tree=tree,
+        best_trajectory=tree.best_terminal_path(),
+        grpo_groups=tree.export_grpo_groups(cfg.min_visits_grpo, cfg.min_q_std_grpo),
+        value_targets=tree.export_value_targets(cfg.min_visits_value),
+        rollout_tokens=rollout_tokens,
+        n_expansions=n_expansions,
+        n_terminal_verifications=n_terminal_verifications,
+        n_verified_correct=n_verified_correct,
+        verifications=verifications,
+    )

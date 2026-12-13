@@ -20,12 +20,11 @@ Scoring modes:
 import json
 import math
 import re
-from collections import Counter
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional
 
 import torch
+from pydantic import BaseModel, Field
 from tokenizers import Tokenizer
 
 from ..models.transformer import Transformer
@@ -109,16 +108,15 @@ def _majority_faithful_prediction(predictions: List[float]) -> Optional[float]:
     return sum(best_bucket) / len(best_bucket)
 
 
-@dataclass
-class VerificationResult:
+class VerificationResult(BaseModel):
     reward: float
-    claimed_answer: Optional[float]
-    malba_prediction: Optional[float]
-    expected_answer: Optional[float]
-    gemma_correct: Optional[bool]
-    malba_faithful: bool
-    malba_agrees: bool
-    sympy_codes: List[str] = field(default_factory=list)
+    claimed_answer: Optional[float] = None
+    malba_prediction: Optional[float] = None
+    expected_answer: Optional[float] = None
+    gemma_correct: Optional[bool] = None
+    malba_faithful: bool = False
+    malba_agrees: bool = False
+    sympy_codes: List[str] = Field(default_factory=list)
 
 
 def score_verification(
