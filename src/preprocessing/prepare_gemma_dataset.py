@@ -26,6 +26,7 @@ from ..utils.logger import get_logger
 _logger = get_logger("prepare_gemma_dataset")
 
 DEFAULT_OUTPUT_DIR = Path("data/posttraining/gemma_mcts")
+DEFAULT_TOKENIZER_ID = "google/gemma-3-1b-it"
 MATH500_NEAR_DUPS_PATH = Path(
     "research/contamination_check/results/gemma_stage2/math500_near_duplicates.json"
 )
@@ -164,11 +165,36 @@ def split_stratified(
     )
 
 
+def count_prompt_tokens(
+    rows: List[Dict[str, object]],
+    tokenizer_id: str = DEFAULT_TOKENIZER_ID,
+) -> Optional[Dict[str, float]]:
+    """Computes total / avg / p95 question token counts using Gemma's tokenizer."""
+    if not rows:
+        return {"total_tokens": 0, "avg_tokens": 0.0, "p95_tokens": 0.0}
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
+        lengths = [len(tokenizer.encode(str(r["question"]), add_special_tokens=False)) for r in rows]
+        arr = np.array(lengths, dtype=np.int64)
+        return {
+            "tokenizer": tokenizer_id,
+            "total_tokens": int(arr.sum()),
+            "avg_tokens": round(float(arr.mean()), 2),
+            "p95_tokens": round(float(np.percentile(arr, 95)), 2),
+        }
+    except Exception as exc:
+        _logger.warning(f"Skipping token count ({tokenizer_id} unavailable: {type(exc).__name__})")
+        return None
+
+
 def prepare_gemma_dataset(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     val_per_source: int = DEFAULT_VAL_PER_SOURCE,
     seed: int = SPLIT_SEED,
     force: bool = False,
+    tokenizer_id: Optional[str] = DEFAULT_TOKENIZER_ID,
 ) -> Dict[str, object]:
     train_path = output_dir / "train.parquet"
     val_path = output_dir / "val.parquet"
@@ -249,6 +275,9 @@ def prepare_gemma_dataset(
     pq.write_table(pa.Table.from_pylist(train_rows), train_path)
     pq.write_table(pa.Table.from_pylist(val_rows), val_path)
 
+    train_tok_stats = count_prompt_tokens(train_rows, tokenizer_id) if tokenizer_id else None
+    val_tok_stats = count_prompt_tokens(val_rows, tokenizer_id) if tokenizer_id else None
+
     manifest = {
         "seed": seed,
         "val_per_source": val_per_source,
@@ -262,9 +291,19 @@ def prepare_gemma_dataset(
             "gsm8k": sum(1 for r in val_rows if r["source"] == "gsm8k"),
             "math": sum(1 for r in val_rows if r["source"] == "math"),
         },
+        "train_prompt_tokens": train_tok_stats,
+        "val_prompt_tokens": val_tok_stats,
         "filtering_stats": stats,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))
+
+    tok_msg = ""
+    if train_tok_stats and val_tok_stats:
+        tok_msg = (
+            f" | prompt_tokens: train={train_tok_stats['total_tokens']:,} "
+            f"(avg={train_tok_stats['avg_tokens']}, p95={train_tok_stats['p95_tokens']}), "
+            f"val={val_tok_stats['total_tokens']:,}"
+        )
 
     _logger.info(
         f"Saved Stage 2 splits to {output_dir}: "
@@ -272,7 +311,7 @@ def prepare_gemma_dataset(
         f"MATH={manifest['train_by_source']['math']:,}) | "
         f"val={len(val_rows):,} (GSM8K={manifest['val_by_source']['gsm8k']:,}, "
         f"MATH={manifest['val_by_source']['math']:,}) | "
-        f"decontaminated={stats['math_skipped_decontam']}"
+        f"decontaminated={stats['math_skipped_decontam']}{tok_msg}"
     )
     return manifest
 
@@ -282,6 +321,7 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--val-per-source", type=int, default=DEFAULT_VAL_PER_SOURCE)
     parser.add_argument("--seed", type=int, default=SPLIT_SEED)
+    parser.add_argument("--tokenizer", type=str, default=DEFAULT_TOKENIZER_ID)
     parser.add_argument("--force", action="store_true", help="Overwrite existing parquet splits")
     args = parser.parse_args()
 
@@ -290,4 +330,5 @@ if __name__ == "__main__":
         val_per_source=args.val_per_source,
         seed=args.seed,
         force=args.force,
+        tokenizer_id=args.tokenizer,
     )
