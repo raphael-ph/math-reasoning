@@ -79,7 +79,7 @@ prepare-gemma-dataset:
 #   make train-gemma-mcts                                         # full 500-step run
 #   make train-gemma-mcts STEPS=2 PROBLEMS=2 EVAL_MAX=4 NO_MLFLOW=1 # quick GPU smoke test
 train-gemma-mcts:
-	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run -m scripts.train_gemma_mcts $(if $(STEPS),--max-steps $(STEPS),) $(if $(PROBLEMS),--problems-per-step $(PROBLEMS),) $(if $(EVAL_MAX),--eval-max-problems $(EVAL_MAX),) $(if $(RUN),--run-name $(RUN),) $(if $(NO_MLFLOW),--no-mlflow,)
+	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run --no-sync -m scripts.train_gemma_mcts $(if $(STEPS),--max-steps $(STEPS),) $(if $(PROBLEMS),--problems-per-step $(PROBLEMS),) $(if $(EVAL_MAX),--eval-max-problems $(EVAL_MAX),) $(if $(RUN),--run-name $(RUN),) $(if $(NO_MLFLOW),--no-mlflow,)
 
 mlflow-ui:
 	mlflow ui --backend-store-uri sqlite:///mlruns.db --port 5000
