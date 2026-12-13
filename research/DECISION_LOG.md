@@ -941,3 +941,61 @@ require the policy itself to emit Python code and train a 7B Process Preference 
      a runnable CLI demo (`rust/src/main.rs`).
    - **Next increments:** (2) batched virtual loss (`select_batch`), (3) path reconstruction and
      trajectory/preference-pair export, (4) `pyo3` + `maturin` Python bindings.
+
+---
+
+## 2026-12-13 — Stage 2 Complete Implementation (`Gemma-3-1B-Malba`: MCTS-GRPO + Value Head)
+
+All 4 Rust MCTS increments and all 4 Python Stage 2 pipeline steps are now implemented and verified
+locally (`12/12` `cargo test`, `17/17` Stage 2 `pytest`).
+
+### 1. Dataset & Contamination Decisions (`src/preprocessing/prepare_gemma_dataset.py`)
+- **Why not reuse `MetaMathQA`?** `Malba-RL-v5` was trained on `MetaMathQA` (augmented math CoT).
+  Training `Gemma-3-1B` on the same prompt distribution would introduce formalizer-bias that a
+  reviewer could challenge. Instead, Stage 2 trains strictly on **clean, unaugmented** `openai/gsm8k[train]`
+  (`7,473`) + `DigitalLearningGmbH/MATH-lighteval[train]` (`7,500`).
+- **Contamination audit (`--corpus gemma_stage2`):**
+  - Checked against GSM8K-test (`0.00%`), ENEM (`0.00%`), BLUEX (`0.00%`), and MATH-500 (`1` exact +
+    `17` near-duplicates = `3.40%`).
+  - `prepare_gemma_dataset.py` programmatically filters all 18 MATH-500 overlaps (`0.00%` final
+    contamination) and keeps only numeric-verifiable problems (`13,274` total):
+    - **`train.parquet`:** `12,774` rows (`7,223` GSM8K + `5,551` MATH)
+    - **`val.parquet`:** `500` rows (`250` GSM8K + `250` MATH) — internal validation only
+- **Strict benchmark boundary:** **ENEM, USP/FUVEST, and UNICAMP (BLUEX)** are **never** touched
+  during training or validation and are strictly reserved for final post-training benchmarking
+  (Gemma-3's pretraining cutoff is August 2024, so post-cutoff Brazilian exams are strictly unseen).
+
+### 2. Full Fine-Tuning vs. LoRA & Optimizer Choice
+- **Decision: Full-parameter fine-tuning (no LoRA).** Following Biderman et al. (*"LoRA Learns Less
+  and Forgets Less"*, TMLR 2024), full fine-tuning outperforms LoRA on reasoning-intensive domains
+  (math and code) where the model must acquire new structured reasoning behaviors rather than light
+  style adaptation.
+- **Fitting full 1B FT on a single 16 GB RTX 5070 Ti without weight quantization:**
+  - `Adafactor` (Shazeer & Stern, ICML 2018) with `scale_parameter=False, relative_step=False,
+    warmup_init=False` replaces AdamW's ~8 GB fp32 moment tensors with factored row/column second
+    moments (~50 MB) while keeping full `bf16` weights and `fp32` updates.
+  - Combined with `gradient_checkpointing`, chunked fp32 `sequence_logprobs` (`chunk_size=1024`
+    capping Gemma's 262k-vocab log-softmax at ~1.07 GB), and per-group micro-batched `.backward()`,
+    the full system (`Gemma-3-1B` policy `~2 GB` + frozen `bf16` `ref_backbone` `~2 GB` + fused
+    `Malba-RL-v5` `~0.35 GB` + activations) stays comfortably within 16 GB VRAM.
+
+### 3. MCTS Search, Step Delimitation & MCTS-GRPO Optimization
+- **Step tags:** XML-style `<step>...</step>` and `<answer>...</answer>` tags (no vocabulary
+  resize; `stop_strings=["</step>", "</answer>"]`). Stripped cleanly by `MalbaVerifier` before
+  formalization (matching our `STRIP_ANSWER=1` validation) and strippable for clean human output.
+- **Batched Virtual-Loss GPU Expansion:** Rust `malba_mcts.MctsTree::select_batch(batch_size=4)`
+  (Chaslot et al. 2008; Silver et al. 2016) selects 4 non-colliding leaves per round;
+  `GemmaPolicyValue.expand_steps_batch` left-pads all 4 leaves into **1** `predict_value()` call
+  and **1** `backbone.generate(..., num_return_sequences=4)` call (`16` sequences decoded in parallel).
+- **MCTS-GRPO + Value Head BCE (`src/trainer/mcts_grpo.py`):**
+  - Reuses Stage 1's `src/trainer/grpo_math.py` (`group_advantages`, chunked fp32
+    `sequence_logprobs`, clipped surrogate + Schulman k3 KL `grpo_loss`) directly on variable-size
+    sibling groups exported by `tree.export_grpo_groups(min_visits=2, min_q_std=0.05)` — using all
+    visited siblings rather than discarding all but one winner/loser pair as in DPO.
+  - Jointly trains the linear Value Head via `F.binary_cross_entropy(V_theta(s), Q_mcts)` on
+    `tree.export_value_targets(min_visits=2)` with `value_head_warmup_steps=50` (cold-start Round 0
+    uses pure `Malba-RL-v5 + SymPy` symbolic rewards until the Value Head is calibrated).
+- **Tree Reconstruction & Traceability (`src/mcts/visualize.py`):**
+  - Serializes full Rust trees (`SerializedTree` / `SerializedNode` Pydantic models) to `.json` and
+    Mermaid `.mmd` diagrams and logs sample trees per eval checkpoint to MLflow artifacts for
+    qualitative analysis and dissertation figures.
