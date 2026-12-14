@@ -147,6 +147,34 @@ class TestMctsSearch(unittest.TestCase):
         self.assertIn(2, batch_sizes_seen)
         self.assertEqual(res.best_trajectory.q_value, 1.0)
 
+    def test_value_head_mode_verifies_newly_spawned_terminals_immediately(self):
+        """Regression test: `use_value_head=True` must still verify newly spawned `<answer>` leaves
+        immediately with Malba+SymPy rather than leaving them at `visits=0`."""
+        solver = _MockGemmaSolver()
+        verifier = MalbaVerifier(
+            num_samples=1,
+            generate_fn=lambda cot, k: [_GOOD_SYMPY if "18" in cot else _BAD_SYMPY] * k,
+        )
+        cfg = SearchConfig(
+            num_batches=2,  # Batch 1 expands root; Batch 2 expands depth-1 children -> spawns terminals
+            batch_size=2,
+            num_candidates=2,
+            max_depth=4,
+            use_value_head=True,
+        )
+        res = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=solver,
+            verifier=verifier,
+            expected_answer=26.0,
+            config=cfg,
+        )
+        # Even with only 2 batches, newly spawned terminals must already be verified (`visits >= 1`).
+        self.assertGreater(res.n_terminal_verifications, 0)
+        self.assertGreater(res.n_verified_correct, 0)
+        self.assertIsNotNone(res.best_trajectory)
+        self.assertAlmostEqual(res.best_trajectory.q_value, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

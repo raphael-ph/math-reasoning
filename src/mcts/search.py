@@ -158,26 +158,27 @@ def run_mcts_search(
                 n_expansions += 1
 
                 if cfg.use_value_head and exp.value_estimate is not None:
-                    # AlphaZero / AlphaProof style: backprop Value Head prediction immediately.
+                    # AlphaZero / AlphaProof style: backprop Value Head prediction for intermediate node.
                     tree.backpropagate(leaf_id, exp.value_estimate)
                 else:
-                    # Cold-start Round 0 (no trained Value Head yet): clear virtual loss on parent,
-                    # and immediately verify any newly spawned terminal children with Malba + SymPy
-                    # so real symbolic rewards flow up the tree right away.
+                    # Cold-start Round 0 (no trained Value Head yet): clear virtual loss on parent.
                     tree.revert_virtual_loss(leaf_id)
-                    for cid in child_ids:
-                        if tree.node(cid).is_terminal:
-                            sol_text = tree.get_solution_text(cid, "\n")
-                            ver = verifier.verify_solution(
-                                sol_text,
-                                expected_answer=expected_answer,
-                                num_samples=cfg.malba_samples,
-                            )
-                            verifications.append(ver)
-                            n_terminal_verifications += 1
-                            if ver.reward >= 1.0:
-                                n_verified_correct += 1
-                            tree.backpropagate(cid, ver.reward)
+
+                # Always verify any newly spawned terminal children immediately with Malba + SymPy
+                # (4.5 ms) so real symbolic rewards flow up the tree in BOTH cold-start and Value Head modes.
+                for cid in child_ids:
+                    if tree.node(cid).is_terminal:
+                        sol_text = tree.get_solution_text(cid, "\n")
+                        ver = verifier.verify_solution(
+                            sol_text,
+                            expected_answer=expected_answer,
+                            num_samples=cfg.malba_samples,
+                        )
+                        verifications.append(ver)
+                        n_terminal_verifications += 1
+                        if ver.reward >= 1.0:
+                            n_verified_correct += 1
+                        tree.backpropagate(cid, ver.reward)
 
     return SearchResult(
         tree=tree,

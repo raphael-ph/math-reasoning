@@ -52,7 +52,7 @@ _SAFE_BUILTINS: Dict[str, Any] = {name: getattr(builtins, name) for name in _ALL
 _SAFE_BUILTINS["__import__"] = _restricted_import
 
 
-class _Timeout(Exception):
+class _Timeout(BaseException):
     pass
 
 
@@ -106,7 +106,7 @@ def _parse_last_number(stdout: str) -> Optional[float]:
     first (not bare float()) so answers like a fraction ("144/2") or an unevaluated
     sympy expression still resolve to their numeric value."""
     lines = [line.strip() for line in stdout.strip().splitlines() if line.strip()]
-    if not lines:
+    if not lines or len(lines[-1]) > 500:
         return None
     try:
         return float(sympy.sympify(lines[-1]).evalf())
