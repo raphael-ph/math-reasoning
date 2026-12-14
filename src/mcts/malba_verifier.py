@@ -46,11 +46,11 @@ EOS_TOKEN = "<|endoftext|>"
 N_EMBEDDINGS, N_HEADS, N_LAYER = 912, 12, 12
 
 _ANSWER_TAG_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", flags=re.DOTALL | re.IGNORECASE)
-_FINAL_ANSWER_RE = re.compile(r"Final\s+Answer\s*:\s*([^\n]+)", flags=re.IGNORECASE)
+_FINAL_ANSWER_RE = re.compile(r"(?:Final\s+)?Answer\s*:\s*([^\n]+)", flags=re.IGNORECASE)
 _HASH_ANSWER_RE = re.compile(r"####\s*([^\n]+)")
 _STEP_TAG_RE = re.compile(r"</?step>", flags=re.IGNORECASE)
 _TRAILING_ANS_RE = re.compile(
-    r"(?:<answer>.*?</answer>|Final\s+Answer\s*:.*|####.*|The\s+answer\s+is\s*:.*)$",
+    r"(?:<answer>.*?</answer>|(?:Final\s+)?Answer\s*:.*|####.*|The\s+answer\s+is\s*:.*)$",
     flags=re.DOTALL | re.IGNORECASE,
 )
 

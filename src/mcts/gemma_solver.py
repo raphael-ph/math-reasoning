@@ -71,15 +71,21 @@ def build_step_prompt(tokenizer, path_steps: List[str]) -> str:
         )
 
     if prior_steps:
-        prefix = "\n".join(prior_steps) + "\n<step>"
+        # Leave depth >= 1 open so Gemma can emit either `<step>...</step>` or `<answer>NUMBER</answer>`.
+        prefix = "\n".join(prior_steps) + "\n"
     else:
         prefix = "<step>"
     return base + prefix
 
 
+_TERMINAL_MARKERS = ("<answer>", "</answer>", "answer:")
+
+
 def is_terminal_step(step_text: str, hit_eos: bool) -> bool:
+    if hit_eos:
+        return True
     lower = step_text.lower()
-    return ("<answer>" in lower) or ("</answer>" in lower) or ("final answer:" in lower) or hit_eos
+    return any(marker in lower for marker in _TERMINAL_MARKERS)
 
 
 def merge_duplicate_candidates(
@@ -254,9 +260,13 @@ class GemmaPolicyValue(nn.Module):
                     continue
 
                 decoded = self.tokenizer.decode(trimmed_ids, skip_special_tokens=True).strip()
-                full_step = f"<step>{decoded}"
-                if "</step>" not in full_step.lower() and "</answer>" not in full_step.lower():
-                    full_step = f"{full_step}</step>"
+                prefilled_step = len(paths_batch[b]) == 1
+                if prefilled_step:
+                    full_step = f"<step>{decoded}"
+                    if "</step>" not in full_step.lower() and "</answer>" not in full_step.lower():
+                        full_step = f"{full_step}</step>"
+                else:
+                    full_step = decoded
 
                 lp_slice = trans_scores[idx, :n_toks]
                 finite_mask = torch.isfinite(lp_slice)
