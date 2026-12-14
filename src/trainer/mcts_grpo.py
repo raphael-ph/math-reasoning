@@ -107,7 +107,11 @@ def tokenize_grpo_group(
 
     prefilled_step = len(prefix_steps) == 1
     for step in candidate_steps:
-        comp_text = _strip_leading_step_tag(step) if prefilled_step else step
+        if prefilled_step:
+            comp_text = _strip_leading_step_tag(step)
+        else:
+            s = step.lstrip()
+            comp_text = s[1:] if s.startswith("<") else step
         comp_ids: List[int] = tokenizer.encode(comp_text, add_special_tokens=False)
         if not comp_ids:
             eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id

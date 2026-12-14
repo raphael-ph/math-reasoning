@@ -56,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-batches", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-candidates", type=int, default=4)
-    parser.add_argument("--max-depth", type=int, default=6)
+    parser.add_argument("--max-depth", type=int, default=8)
     parser.add_argument("--malba-samples", type=int, default=1)
 
     parser.add_argument("--eval-interval", type=int, default=50)

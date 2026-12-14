@@ -61,7 +61,7 @@ class TestMctsSearch(unittest.TestCase):
         p0 = build_step_prompt(None, ["What is 2+2?"])
         self.assertTrue(p0.endswith("<step>"))
         p1 = build_step_prompt(None, ["What is 2+2?", "<step>Add 2 and 2.</step>"])
-        self.assertTrue(p1.endswith("<step>Add 2 and 2.</step>\n"))
+        self.assertTrue(p1.endswith("<step>Add 2 and 2.</step>\n<"))
         self.assertFalse(p1.endswith("<step>"))
 
         steps, priors, terms = merge_duplicate_candidates(

@@ -42,7 +42,7 @@ class SearchConfig(BaseModel):
     max_step_tokens: int = 128
     temperature: float = 0.8
     top_p: float = 0.95
-    max_depth: int = 6
+    max_depth: int = 8
     c_init: float = 1.25
     virtual_loss: int = 1
     use_value_head: bool = False  # False in cold-start Round 0; True once Value Head is trained
