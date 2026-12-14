@@ -164,21 +164,26 @@ class GemmaPolicyValue(nn.Module):
         nn.init.zeros_(self.value_head.bias)
 
     def predict_value(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        """Predicts scalar win probability `V_theta(s) in (0, 1)` from the last non-pad hidden state."""
-        outputs = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-            use_cache=False,
-        )
-        last_hidden = outputs.hidden_states[-1]  # (B, T, H)
-        # Index the last non-pad token per sequence (works for both left and right padding).
-        if self.tokenizer.padding_side == "left":
-            pooled = last_hidden[:, -1, :]
-        else:
-            last_idx = attention_mask.sum(dim=-1).clamp(min=1) - 1
-            pooled = last_hidden[torch.arange(last_hidden.size(0), device=last_hidden.device), last_idx]
-        logits = self.value_head(pooled.float()).squeeze(-1)
+        """Predicts scalar win probability `V_theta(s) in (0, 1)` from the last non-pad hidden state.
+
+        Backbone features are detached (`torch.no_grad`) so scalar Value Head BCE updates
+        never distort Gemma's token log-probabilities or destabilize GRPO KL.
+        """
+        with torch.no_grad():
+            outputs = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=True,
+                use_cache=False,
+            )
+            last_hidden = outputs.hidden_states[-1]  # (B, T, H)
+            # Index the last non-pad token per sequence (works for both left and right padding).
+            if self.tokenizer.padding_side == "left":
+                pooled = last_hidden[:, -1, :]
+            else:
+                last_idx = attention_mask.sum(dim=-1).clamp(min=1) - 1
+                pooled = last_hidden[torch.arange(last_hidden.size(0), device=last_hidden.device), last_idx]
+        logits = self.value_head(pooled.detach().float()).squeeze(-1)
         return torch.sigmoid(logits)
 
     @torch.no_grad()

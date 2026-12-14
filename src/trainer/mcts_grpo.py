@@ -48,11 +48,11 @@ class MCTSGRPOConfig(BaseModel):
     problems_per_step: int = Field(default=4, ge=1)
     num_inner_epochs: int = Field(default=1, ge=1)
 
-    lr: float = Field(default=1e-5, gt=0.0)
+    lr: float = Field(default=1e-6, gt=0.0)
     value_lr: float = Field(default=1e-4, gt=0.0)
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     clip_epsilon: float = Field(default=0.2, gt=0.0)
-    kl_coef: float = Field(default=0.02, ge=0.0)
+    kl_coef: float = Field(default=0.04, ge=0.0)
     value_loss_coef: float = Field(default=0.5, ge=0.0)
     advantage_eps: float = Field(default=1e-4, gt=0.0)
 
