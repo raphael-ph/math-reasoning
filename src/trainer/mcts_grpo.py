@@ -284,7 +284,7 @@ class MCTSGRPOTrainer:
         self.policy.eval()
         for i, row in enumerate(batch_rows):
             question = row["question"]
-            expected = row.get("numeric_answer")
+            expected = row.get("expected_answer", row.get("numeric_answer"))
             res = run_mcts_search(
                 question=question,
                 solver=self.policy,
@@ -463,11 +463,12 @@ class MCTSGRPOTrainer:
         sample_trees: List[SerializedTree] = []
 
         for i, row in enumerate(rows):
+            expected = row.get("expected_answer", row.get("numeric_answer"))
             res = run_mcts_search(
                 question=row["question"],
                 solver=self.policy,
                 verifier=self.verifier,
-                expected_answer=row.get("numeric_answer"),
+                expected_answer=expected,
                 config=eval_cfg,
             )
             val_rollout_tokens += res.rollout_tokens
@@ -482,7 +483,7 @@ class MCTSGRPOTrainer:
                     serialize_search_result(
                         res,
                         question=row["question"],
-                        expected_answer=row.get("numeric_answer"),
+                        expected_answer=expected,
                         problem_id=str(row.get("id", f"val_{i}")),
                     )
                 )
@@ -566,6 +567,7 @@ class MCTSGRPOTrainer:
                     f"[step {done}/{self.config.max_steps}] "
                     f"grpo={metrics['loss_grpo']:.4f} val_h={metrics['loss_value']:.4f} "
                     f"kl={metrics['mean_kl']:.4f} ratio={metrics['mean_ratio']:.3f} "
+                    f"n_grp={int(metrics['n_grpo_groups'])} gnorm={metrics['grad_norm']:.3f} "
                     f"ver={metrics['verified_rate']:.2%} best_q={metrics['best_q_mean']:.3f} "
                     f"roll_tok={int(metrics['total_rollout_tokens']):,} "
                     f"train_tok={int(metrics['total_trained_tokens']):,} "

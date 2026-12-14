@@ -166,8 +166,8 @@ def test_mcts_grpo_trainer_step_gradients_ratios_and_artifacts(tmp_path):
     verifier = _ExactVerifier()
 
     rows = [
-        {"id": "p0", "question": "What is 2 + 3?", "numeric_answer": 5.0},
-        {"id": "p1", "question": "Find 2 + 3.", "numeric_answer": 5.0},
+        {"id": "p0", "question": "What is 2 + 3?", "expected_answer": 5.0},
+        {"id": "p1", "question": "Find 2 + 3.", "expected_answer": 5.0},
     ]
 
     cfg = MCTSGRPOConfig(
