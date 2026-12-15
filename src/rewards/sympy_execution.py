@@ -101,17 +101,30 @@ def run_sympy_completion(code: str, timeout: int = EXEC_TIMEOUT_SECONDS) -> Exec
         signal.signal(signal.SIGALRM, old_handler)
 
 
-def _parse_last_number(stdout: str) -> Optional[float]:
-    """Parses the last non-empty printed line as a number. Goes through sympy.sympify
-    first (not bare float()) so answers like a fraction ("144/2") or an unevaluated
-    sympy expression still resolve to their numeric value."""
+def _parse_last_number(stdout: str, timeout: int = PERTURB_TIMEOUT_SECONDS) -> Optional[float]:
+    """Parses the last non-empty printed line as a number. Tries fast `float()` first, then
+    falls back to `sympy.sympify(...).evalf()` under SIGALRM so huge unevaluated expressions
+    (e.g. `10**10000000 / 3`) can never hang `mpmath`."""
     lines = [line.strip() for line in stdout.strip().splitlines() if line.strip()]
     if not lines or len(lines[-1]) > 500:
         return None
+    last = lines[-1]
     try:
-        return float(sympy.sympify(lines[-1]).evalf())
-    except Exception:
+        val = float(last)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        pass
+
+    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+    signal.alarm(timeout)
+    try:
+        val = float(sympy.sympify(last).evalf())
+        return val if math.isfinite(val) else None
+    except BaseException:
         return None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
 
 
 # Trivial wrapper calls that only cast/wrap a value without performing math — we trace

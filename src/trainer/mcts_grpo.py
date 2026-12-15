@@ -513,25 +513,39 @@ class MCTSGRPOTrainer:
                 mlflow.log_artifact(str(json_path), artifact_path=f"mcts_trees/step_{step_idx}")
                 mlflow.log_artifact(str(mmd_path), artifact_path=f"mcts_trees/step_{step_idx}")
 
-    def train(self, use_mlflow: bool = True) -> None:
+    def train(
+        self,
+        use_mlflow: bool = True,
+        start_step: int = 0,
+        mlflow_run_id: Optional[str] = None,
+    ) -> None:
         """Main Stage 2 MCTS-GRPO training loop with MLflow tracking & Elapsed/ETA logging."""
         rng = random.Random(self.config.seed)
         indices = list(range(len(self.train_rows)))
         rng.shuffle(indices)
         cursor = 0
+        # Fast-forward deterministic batch cursor when resuming from a checkpoint.
+        for _ in range(start_step * self.config.problems_per_step):
+            if cursor >= len(indices):
+                rng.shuffle(indices)
+                cursor = 0
+            cursor += 1
 
         self.config.output_dir.mkdir(parents=True, exist_ok=True)
         start_time = time.time()
 
         if use_mlflow:
             mlflow.set_experiment(self.config.experiment_name)
-            ctx = mlflow.start_run(run_name=self.config.run_name)
+            if mlflow_run_id:
+                ctx = mlflow.start_run(run_id=mlflow_run_id)
+            else:
+                ctx = mlflow.start_run(run_name=self.config.run_name)
         else:
             from contextlib import nullcontext
             ctx = nullcontext()
 
         with ctx:
-            if use_mlflow:
+            if use_mlflow and not mlflow_run_id:
                 mlflow.log_params(
                     {
                         "max_steps": self.config.max_steps,
@@ -550,7 +564,8 @@ class MCTSGRPOTrainer:
                     }
                 )
 
-            for step in range(self.config.max_steps):
+            steps_to_run = self.config.max_steps - start_step
+            for step in range(start_step, self.config.max_steps):
                 batch_rows: List[Dict[str, Any]] = []
                 for _ in range(self.config.problems_per_step):
                     if cursor >= len(indices):
@@ -563,7 +578,8 @@ class MCTSGRPOTrainer:
 
                 elapsed = time.time() - start_time
                 done = step + 1
-                eta = (elapsed / done) * (self.config.max_steps - done)
+                completed_now = done - start_step
+                eta = (elapsed / completed_now) * (steps_to_run - completed_now)
                 _logger.info(
                     f"[step {done}/{self.config.max_steps}] "
                     f"grpo={metrics['loss_grpo']:.4f} val_h={metrics['loss_value']:.4f} "

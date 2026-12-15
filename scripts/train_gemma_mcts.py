@@ -64,6 +64,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-interval", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-mlflow", action="store_true")
+    parser.add_argument("--resume-from", type=Path, default=None, help="Checkpoint dir to resume policy weights from (ref_backbone stays base --model-id)")
+    parser.add_argument("--start-step", type=int, default=0, help="Step index to resume from (e.g. 50 when resuming from step_50)")
+    parser.add_argument("--mlflow-run-id", type=str, default=None, help="Existing MLflow run ID to append metrics to seamlessly")
     return parser.parse_args()
 
 
@@ -88,13 +91,16 @@ def main() -> None:
     _logger.info(f"Loaded Stage 2 dataset: train={len(train_rows):,} val={len(val_rows):,}")
 
     # 1. Policy + Value Head (full-parameter bf16 with gradient checkpointing)
-    _logger.info(f"Loading policy model: {args.model_id}")
+    policy_source = str(args.resume_from) if args.resume_from else args.model_id
+    _logger.info(f"Loading policy model: {policy_source}")
     policy = GemmaPolicyValue(
-        model_id=args.model_id,
+        model_id=policy_source,
         device=device,
         dtype=dtype,
         gradient_checkpointing=(device == "cuda"),
     )
+    if args.resume_from:
+        policy.load_value_head(args.resume_from)
 
     # 2. Frozen reference backbone for KL anchor
     _logger.info(f"Loading frozen reference backbone: {args.model_id}")
@@ -151,7 +157,11 @@ def main() -> None:
         train_rows=train_rows,
         val_rows=val_rows,
     )
-    trainer.train(use_mlflow=not args.no_mlflow)
+    trainer.train(
+        use_mlflow=not args.no_mlflow,
+        start_step=args.start_step,
+        mlflow_run_id=args.mlflow_run_id,
+    )
 
 
 if __name__ == "__main__":
