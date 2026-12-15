@@ -109,10 +109,13 @@ def main() -> None:
         num_samples=args.malba_samples,
     )
 
+    output_dir = args.output_dir / args.run_name if args.run_name else args.output_dir
+    _logger.info(f"Checkpoints & MCTS trees will be saved under: {output_dir}")
+
     config = MCTSGRPOConfig(
         experiment_name=args.experiment_name,
         run_name=args.run_name,
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         train_parquet=args.train_parquet,
         val_parquet=args.val_parquet,
         max_steps=args.max_steps,
