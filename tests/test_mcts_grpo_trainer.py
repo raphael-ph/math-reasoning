@@ -177,6 +177,7 @@ def test_mcts_grpo_trainer_step_gradients_ratios_and_artifacts(tmp_path):
         num_inner_epochs=1,
         lr=1e-2,
         value_lr=1e-2,
+        value_loss_coef=0.5,
         value_head_warmup_steps=1,
         logprob_chunk_size=16,
         search=SearchConfig(
@@ -235,6 +236,8 @@ def test_mcts_grpo_trainer_step_gradients_ratios_and_artifacts(tmp_path):
     # Evaluate + tree artifact saving
     val_metrics, val_trees = trainer.evaluate(step_idx=1)
     assert val_metrics["val_verified_rate"] == 1.0
+    assert val_metrics["val_raw_accuracy"] == 1.0
+    assert val_metrics["val_unverified_correct_rate"] == 0.0
     assert len(val_trees) == 2
 
     trainer._save_tree_artifacts(val_trees, step_idx=1, use_mlflow=False)

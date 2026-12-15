@@ -53,12 +53,12 @@ class MCTSGRPOConfig(BaseModel):
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     clip_epsilon: float = Field(default=0.2, gt=0.0)
     kl_coef: float = Field(default=0.04, ge=0.0)
-    value_loss_coef: float = Field(default=0.5, ge=0.0)
+    value_loss_coef: float = Field(default=0.0, ge=0.0)
     advantage_eps: float = Field(default=1e-4, gt=0.0)
 
-    # Cold-start Round 0: keep Value Head disabled during search until it has been trained
-    # for `value_head_warmup_steps` updates against Malba+SymPy ground-truth Q targets.
-    value_head_warmup_steps: int = Field(default=50, ge=0)
+    # Critic-free symbolic MCTS-GRPO by default (value_head disabled); set e.g. 50 +
+    # value_loss_coef=0.5 to reproduce the Value Head ablation.
+    value_head_warmup_steps: int = Field(default=1_000_000, ge=0)
 
     # Chunk size for fp32 log_softmax over Gemma's 262k vocab (1024 * 262k * 4B ~= 1.07 GB).
     logprob_chunk_size: int = Field(default=1024, ge=1)
@@ -107,11 +107,7 @@ def tokenize_grpo_group(
 
     prefilled_step = len(prefix_steps) == 1
     for step in candidate_steps:
-        if prefilled_step:
-            comp_text = _strip_leading_step_tag(step)
-        else:
-            s = step.lstrip()
-            comp_text = s[1:] if s.startswith("<") else step
+        comp_text = _strip_leading_step_tag(step) if prefilled_step else step
         comp_ids: List[int] = tokenizer.encode(comp_text, add_special_tokens=False)
         if not comp_ids:
             eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id
@@ -458,6 +454,7 @@ class MCTSGRPOTrainer:
 
         self.policy.eval()
         n_verified = 0
+        n_partial = 0
         best_q_vals: List[float] = []
         val_rollout_tokens = 0
         sample_trees: List[SerializedTree] = []
@@ -477,6 +474,8 @@ class MCTSGRPOTrainer:
                 best_q_vals.append(q)
                 if q >= 1.0:
                     n_verified += 1
+                elif q > 0.0:
+                    n_partial += 1
 
             if len(sample_trees) < self.config.log_trees_per_eval:
                 sample_trees.append(
@@ -491,6 +490,8 @@ class MCTSGRPOTrainer:
         n_total = len(rows)
         val_metrics = {
             "val_verified_rate": n_verified / n_total if n_total else 0.0,
+            "val_raw_accuracy": (n_verified + n_partial) / n_total if n_total else 0.0,
+            "val_unverified_correct_rate": n_partial / n_total if n_total else 0.0,
             "val_best_q_mean": sum(best_q_vals) / len(best_q_vals) if best_q_vals else 0.0,
             "val_rollout_tokens": float(val_rollout_tokens),
         }
@@ -582,7 +583,9 @@ class MCTSGRPOTrainer:
                     if val_metrics:
                         _logger.info(
                             f"  [eval step {done}] "
+                            f"val_raw_acc={val_metrics['val_raw_accuracy']:.2%} "
                             f"val_verified_rate={val_metrics['val_verified_rate']:.2%} "
+                            f"val_unverified_ok={val_metrics['val_unverified_correct_rate']:.2%} "
                             f"val_best_q_mean={val_metrics['val_best_q_mean']:.3f}"
                         )
                         if use_mlflow:

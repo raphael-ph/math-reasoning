@@ -71,8 +71,8 @@ def build_step_prompt(tokenizer, path_steps: List[str]) -> str:
         )
 
     if prior_steps:
-        # Prefill just `<` at depth >= 1 so Gemma chooses cleanly between `<step>` and `<answer>`.
-        prefix = "\n".join(prior_steps) + "\n<"
+        # Leave depth >= 1 unprefilled after newline to avoid splitting `<step>`/`<answer>` BPE tokens.
+        prefix = "\n".join(prior_steps) + "\n"
     else:
         prefix = "<step>"
     return base + prefix
@@ -271,7 +271,7 @@ class GemmaPolicyValue(nn.Module):
                     if "</step>" not in full_step.lower() and "</answer>" not in full_step.lower():
                         full_step = f"{full_step}</step>"
                 else:
-                    full_step = decoded if decoded.startswith("<") else f"<{decoded}"
+                    full_step = decoded
 
                 lp_slice = trans_scores[idx, :n_toks]
                 finite_mask = torch.isfinite(lp_slice)

@@ -50,8 +50,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--value-lr", type=float, default=1e-4)
     parser.add_argument("--kl-coef", type=float, default=0.04)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
-    parser.add_argument("--value-loss-coef", type=float, default=0.5)
-    parser.add_argument("--value-head-warmup-steps", type=int, default=50)
+    parser.add_argument("--value-loss-coef", type=float, default=0.0)
+    parser.add_argument("--value-head-warmup-steps", type=int, default=1_000_000)
 
     parser.add_argument("--num-batches", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=4)
