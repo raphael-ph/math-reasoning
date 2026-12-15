@@ -1065,3 +1065,42 @@ qualitative and quantitative evidence for the thesis:
   fused `Malba-RL-v5` generates all `k=3` samples in one batched pass (`temp=0.7, top_p=0.9`,
   ~5% total step overhead), we bumped the default `--malba-samples` to `3` for `gemma_malba_v4`
   to maximize reward fidelity during training.
+
+---
+
+## 2026-12-15 — Removing the Value Head: Critic-Free Symbolic MCTS-GRPO (`gemma_malba_v3` → `v4`)
+
+### 1. Empirical Post-Mortem of `gemma_malba_v3` (350 steps with Value Head)
+Running `gemma_malba_v3` overnight to step 350 revealed steady degradation after Value Head
+bootstrapping turned on at step 50:
+- **`val_best_q_mean` (`n=64`, 50/50 GSM8K + MATH):**
+  `0.3516` (step 50) → `0.3202` (100) → `0.3509` (150) → `0.3276` (200) → `0.3136` (250) →
+  `0.2705` (300) → `0.2951` (350, `val_verified_rate = 21.88%`).
+- **Train `best_q_mean` (50-step windows):**
+  `0.4006 → 0.3929 → 0.3571 → 0.3745 → 0.4104 → 0.3929 → 0.3682`.
+- **Two root causes diagnosed from metrics + `step_350/tree_2.json`:**
+  1. **Value Head bootstrapping bias on shallow math trees:** Unlike Go (~200 moves) or Lean
+     (~30–50 tactics), GSM8K/MATH solutions are only 3–6 steps deep and reach exact
+     `Malba-RL-v5 + SymPy` verification in `4.5 ms`. Backpropagating noisy linear-probe
+     $V_\theta(s)$ estimates into `Q(s, a)` generated spurious GRPO sibling contrast on completely
+     failed trees (`ver = 0.00%`), causing policy drift/overfitting to the linear probe — directly
+     echoing DeepSeekMath's motivation for **critic-free GRPO** (Shao et al., 2024).
+  2. **Bare `<` prefill BPE corruption:** Prefilling standalone `<` at depth $\ge 1$ split
+     `<step>`/`<answer>` into an out-of-distribution BPE prefix, causing multilingual XML-tag
+     hallucinations (`<市区>`, `<න 걸어>`, `<িবদ্ধ>`, `<rumpit>`) by step 350.
+
+### 2. Decision (`f4ac88d`, `b577ac2`, `gemma_malba_v4`)
+- **Default to Critic-Free Symbolic MCTS-GRPO:** `use_value_head = False`,
+  `value_loss_coef = 0.0` (`--value-head-warmup-steps 1000000` by default; Value Head remains
+  available via CLI flags to reproduce the `v3` ablation). Every GRPO sibling comparison is now
+  100% grounded in real `Malba-RL-v5 + SymPy` (`k = 3` majority consensus) terminal outcomes.
+- **Drop bare `<` prefill** at depth $\ge 1$ (plain newline termination).
+- **Observability & isolation:** Log `val_raw_accuracy` and `val_unverified_correct_rate` directly
+  to MLflow alongside `val_verified_rate`, and isolate checkpoints/trees per `--run-name`
+  subfolder (`models/gemma_malba_mcts/<run_name>/`).
+
+### 3. Immediate Validation (`gemma_malba_v4`, Step 50)
+- **`val_verified_rate = 31.25%`** (all-time high; +3.13 pts vs. `v3` step 50's `28.12%`).
+- **`val_raw_accuracy = 57.81%`**, **`val_unverified_correct_rate = 26.56%`** (-1.56 pts cleaner).
+- **`val_best_q_mean = 0.4107`** (all-time high; +16.8% relative over `v3` step 50's `0.3516`).
+- `mean_kl = 0.0108`, `grad_norm = 26.25`, zero tag corruption.
