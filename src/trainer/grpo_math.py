@@ -9,19 +9,25 @@ import torch
 import torch.nn.functional as F
 
 
-def group_advantages(rewards: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
-    """Normalizes rewards within each prompt's group of completions.
+def group_advantages(
+    rewards: torch.Tensor, eps: float = 1e-4, normalize_std: bool = True
+) -> torch.Tensor:
+    """Computes group-relative advantages within each prompt's completion group.
 
     Args:
         rewards: (B, G) — B prompts, G sampled completions per prompt.
         eps: added to the std so a group with identical rewards (std=0) doesn't blow up.
+        normalize_std: if True (vanilla GRPO), divide by `std + eps`; if False (Dr. GRPO,
+            Liu et al. 2025), return mean-centered `rewards - mean` so partial-credit groups
+            preserve their true reward scale relative to full-credit groups.
 
     Returns:
-        (B, G) advantages, zero-mean and unit-variance within each group.
+        (B, G) group-relative advantages.
     """
     mean = rewards.mean(dim=-1, keepdim=True)
+    if not normalize_std:
+        return rewards - mean
     std = rewards.std(dim=-1, keepdim=True)
-
     return (rewards - mean) / (std + eps)
 
 

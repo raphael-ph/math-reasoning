@@ -55,13 +55,17 @@ class MCTSGRPOConfig(BaseModel):
     kl_coef: float = Field(default=0.04, ge=0.0)
     value_loss_coef: float = Field(default=0.0, ge=0.0)
     advantage_eps: float = Field(default=1e-4, gt=0.0)
+    # Dr. GRPO (Liu et al. 2025): mean-centered advantages (Q - mean(Q)) without std division
+    # so unverified partial-credit groups (0.25 vs 0.0) never scale up to the same gradient
+    # magnitude as Malba-verified groups (1.0 vs 0.0).
+    normalize_advantage_std: bool = Field(default=False)
 
     # Critic-free symbolic MCTS-GRPO by default (value_head disabled); set e.g. 50 +
     # value_loss_coef=0.5 to reproduce the Value Head ablation.
     value_head_warmup_steps: int = Field(default=1_000_000, ge=0)
 
-    # Chunk size for fp32 log_softmax over Gemma's 262k vocab (1024 * 262k * 4B ~= 1.07 GB).
-    logprob_chunk_size: int = Field(default=1024, ge=1)
+    # Chunk size for fp32 log_softmax over Gemma's 262k vocab (256 * 262k * 4B ~= 268 MB).
+    logprob_chunk_size: int = Field(default=256, ge=1)
     max_seq_len: int = Field(default=1024, ge=64)
 
     eval_interval: int = Field(default=50, ge=1)
@@ -228,20 +232,35 @@ class MCTSGRPOTrainer:
                     list(group.q_values), dtype=torch.float32, device=self.device
                 )
                 advantages = grpo_math.group_advantages(
-                    q_vals.unsqueeze(0), eps=self.config.advantage_eps
+                    q_vals.unsqueeze(0),
+                    eps=self.config.advantage_eps,
+                    normalize_std=self.config.normalize_advantage_std,
                 ).squeeze(0)
 
-                old_lp = compute_policy_logprobs(
-                    self.policy.backbone,
-                    input_ids,
-                    attention_mask,
-                    chunk_size=self.config.logprob_chunk_size,
+                k_seq = int(input_ids.shape[0])
+                old_lp = torch.cat(
+                    [
+                        compute_policy_logprobs(
+                            self.policy.backbone,
+                            input_ids[s : s + 1],
+                            attention_mask[s : s + 1],
+                            chunk_size=self.config.logprob_chunk_size,
+                        )
+                        for s in range(k_seq)
+                    ],
+                    dim=0,
                 )
-                ref_lp = compute_policy_logprobs(
-                    self.ref_backbone,
-                    input_ids,
-                    attention_mask,
-                    chunk_size=self.config.logprob_chunk_size,
+                ref_lp = torch.cat(
+                    [
+                        compute_policy_logprobs(
+                            self.ref_backbone,
+                            input_ids[s : s + 1],
+                            attention_mask[s : s + 1],
+                            chunk_size=self.config.logprob_chunk_size,
+                        )
+                        for s in range(k_seq)
+                    ],
+                    dim=0,
                 )
 
                 prepared.append(
@@ -354,7 +373,11 @@ class MCTSGRPOTrainer:
             self.policy.train()
             self.optimizer.zero_grad(set_to_none=True)
 
-            # 3a. Micro-batched GRPO loss over variable-size sibling groups
+            # 3a. Per-sequence micro-batched GRPO gradient accumulation over sibling groups.
+            # Because `grpo_loss` averages per sequence (`-seq_values.mean()`), accumulating
+            # `loss_s / (n_g * k_seq)` one sibling at a time yields mathematically identical
+            # gradients while releasing `outputs.logits` and `LogSoftmaxBackward` saved
+            # tensors after every sequence (~4x lower peak VRAM).
             if prepared_groups:
                 n_g = len(prepared_groups)
                 epoch_grpo_loss = 0.0
@@ -363,26 +386,30 @@ class MCTSGRPOTrainer:
                 epoch_ratio = 0.0
 
                 for g in prepared_groups:
-                    new_lp = compute_policy_logprobs(
-                        self.policy.backbone,
-                        g["input_ids"],
-                        g["attention_mask"],
-                        chunk_size=self.config.logprob_chunk_size,
-                    )
-                    loss_g, m_g = grpo_math.grpo_loss(
-                        old_logprobs=g["old_logprobs"],
-                        new_logprobs=new_lp,
-                        ref_logprobs=g["ref_logprobs"],
-                        advantages=g["advantages"],
-                        mask=g["comp_mask"],
-                        clip_epsilon=self.config.clip_epsilon,
-                        kl_coef=self.config.kl_coef,
-                    )
-                    (loss_g / n_g).backward()
-                    epoch_grpo_loss += float(loss_g.item()) / n_g
-                    epoch_kl += m_g["mean_kl"] / n_g
-                    epoch_clip += m_g["clip_fraction"] / n_g
-                    epoch_ratio += m_g["mean_ratio"] / n_g
+                    k_seq = int(g["input_ids"].shape[0])
+                    weight = 1.0 / (n_g * k_seq)
+                    for s in range(k_seq):
+                        new_lp = compute_policy_logprobs(
+                            self.policy.backbone,
+                            g["input_ids"][s : s + 1],
+                            g["attention_mask"][s : s + 1],
+                            chunk_size=self.config.logprob_chunk_size,
+                        )
+                        loss_s, m_s = grpo_math.grpo_loss(
+                            old_logprobs=g["old_logprobs"][s : s + 1],
+                            new_logprobs=new_lp,
+                            ref_logprobs=g["ref_logprobs"][s : s + 1],
+                            advantages=g["advantages"][s : s + 1],
+                            mask=g["comp_mask"][s : s + 1],
+                            clip_epsilon=self.config.clip_epsilon,
+                            kl_coef=self.config.kl_coef,
+                        )
+                        (loss_s * weight).backward()
+                        epoch_grpo_loss += float(loss_s.item()) * weight
+                        epoch_kl += m_s["mean_kl"] * weight
+                        epoch_clip += m_s["clip_fraction"] * weight
+                        epoch_ratio += m_s["mean_ratio"] * weight
+                        del new_lp, loss_s
 
                 loss_grpo_acc += epoch_grpo_loss
                 kl_acc += epoch_kl

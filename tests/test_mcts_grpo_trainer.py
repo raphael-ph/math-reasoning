@@ -247,3 +247,88 @@ def test_mcts_grpo_trainer_step_gradients_ratios_and_artifacts(tmp_path):
     assert mmd_path.exists()
     assert load_tree_json(json_path).question == "What is 2 + 3?"
     assert mmd_path.read_text(encoding="utf-8").startswith("flowchart TD")
+
+
+def test_dr_grpo_advantages_preserve_partial_credit_scale():
+    """Dr. GRPO (`normalize_std=False`) must keep `1.0` verified proofs 4x stronger than
+    `0.25` unverified partial-credit shortcuts (whereas vanilla GRPO scales them identically)."""
+    from src.trainer.grpo_math import group_advantages
+
+    verified_group = torch.tensor([[0.0, 1.0, 0.0]])
+    shortcut_group = torch.tensor([[0.0, 0.25, 0.0]])
+
+    # Vanilla GRPO erases the 4x scale difference
+    v_ver = group_advantages(verified_group, normalize_std=True)
+    v_cut = group_advantages(shortcut_group, normalize_std=True)
+    assert torch.allclose(v_ver, v_cut, atol=1e-3)
+
+    # Dr. GRPO preserves the exact 4x ratio
+    d_ver = group_advantages(verified_group, normalize_std=False)
+    d_cut = group_advantages(shortcut_group, normalize_std=False)
+    assert torch.allclose(d_ver, 4.0 * d_cut, atol=1e-6)
+    assert float(d_ver[0, 1]) > 0.6
+    assert float(d_cut[0, 1]) < 0.2
+
+
+def test_per_sequence_grpo_accumulation_matches_batched_gradients():
+    """Per-sequence `K=1` gradient accumulation must produce identical parameter gradients
+    to a single batched `(K, T)` GRPO backward pass."""
+    from src.trainer import grpo_math
+    from src.trainer.mcts_grpo import compute_policy_logprobs
+
+    torch.manual_seed(7)
+    backbone_batched = _TinyCausalLM(vocab_size=64, hidden_size=16)
+    backbone_accum = _TinyCausalLM(vocab_size=64, hidden_size=16)
+    backbone_accum.load_state_dict(backbone_batched.state_dict())
+
+    input_ids = torch.randint(1, 60, (4, 12))
+    attention_mask = torch.ones_like(input_ids)
+    comp_mask = torch.zeros((4, 11), dtype=torch.bool)
+    comp_mask[:, 5:] = True
+    advantages = torch.tensor([-0.25, 0.75, -0.25, -0.25])
+
+    with torch.no_grad():
+        old_lp = compute_policy_logprobs(backbone_batched, input_ids, attention_mask, chunk_size=8)
+        ref_lp = old_lp - 0.05
+
+    # Batched reference backward
+    new_lp_b = compute_policy_logprobs(backbone_batched, input_ids, attention_mask, chunk_size=8)
+    loss_b, _ = grpo_math.grpo_loss(
+        old_logprobs=old_lp,
+        new_logprobs=new_lp_b,
+        ref_logprobs=ref_lp,
+        advantages=advantages,
+        mask=comp_mask,
+        clip_epsilon=0.2,
+        kl_coef=0.04,
+    )
+    loss_b.backward()
+
+    # Per-sequence micro-batched backward
+    k_seq = input_ids.shape[0]
+    loss_a_total = 0.0
+    for s in range(k_seq):
+        new_lp_s = compute_policy_logprobs(
+            backbone_accum,
+            input_ids[s : s + 1],
+            attention_mask[s : s + 1],
+            chunk_size=8,
+        )
+        loss_s, _ = grpo_math.grpo_loss(
+            old_logprobs=old_lp[s : s + 1],
+            new_logprobs=new_lp_s,
+            ref_logprobs=ref_lp[s : s + 1],
+            advantages=advantages[s : s + 1],
+            mask=comp_mask[s : s + 1],
+            clip_epsilon=0.2,
+            kl_coef=0.04,
+        )
+        (loss_s / k_seq).backward()
+        loss_a_total += float(loss_s.item()) / k_seq
+
+    assert abs(float(loss_b.item()) - loss_a_total) < 1e-6
+    for (name, p_b), (_, p_a) in zip(
+        backbone_batched.named_parameters(), backbone_accum.named_parameters()
+    ):
+        assert p_b.grad is not None and p_a.grad is not None, f"Missing grad on {name}"
+        assert torch.allclose(p_b.grad, p_a.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch on {name}"
