@@ -577,10 +577,13 @@ class MCTSGRPOTrainer:
                     {
                         "max_steps": self.config.max_steps,
                         "problems_per_step": self.config.problems_per_step,
+                        "num_inner_epochs": self.config.num_inner_epochs,
                         "lr": self.config.lr,
                         "value_lr": self.config.value_lr,
                         "clip_epsilon": self.config.clip_epsilon,
                         "kl_coef": self.config.kl_coef,
+                        "normalize_advantage_std": self.config.normalize_advantage_std,
+                        "partial_credit": getattr(self.verifier, "partial_credit", None),
                         "value_loss_coef": self.config.value_loss_coef,
                         "value_head_warmup_steps": self.config.value_head_warmup_steps,
                         "num_batches": self.config.search.num_batches,

@@ -64,6 +64,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-candidates", type=int, default=4)
     parser.add_argument("--max-depth", type=int, default=8)
     parser.add_argument("--malba-samples", type=int, default=3)
+    parser.add_argument(
+        "--partial-credit",
+        type=float,
+        default=0.0,
+        help="Reward for right final answer when Malba fails verification (0.0 = strict binary symbolic reward).",
+    )
 
     parser.add_argument("--eval-interval", type=int, default=50)
     parser.add_argument("--eval-max-problems", type=int, default=64)
@@ -119,6 +125,7 @@ def main() -> None:
         checkpoint_path=args.malba_checkpoint,
         device=device,
         num_samples=args.malba_samples,
+        partial_credit=args.partial_credit,
     )
 
     output_dir = args.output_dir / args.run_name if args.run_name else args.output_dir
