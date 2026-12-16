@@ -46,19 +46,19 @@ class MCTSGRPOConfig(BaseModel):
 
     max_steps: int = Field(default=500, ge=1)
     problems_per_step: int = Field(default=4, ge=1)
-    num_inner_epochs: int = Field(default=1, ge=1)
+    num_inner_epochs: int = Field(default=2, ge=1)
 
-    lr: float = Field(default=1e-6, gt=0.0)
+    lr: float = Field(default=3e-6, gt=0.0)
     value_lr: float = Field(default=1e-4, gt=0.0)
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     clip_epsilon: float = Field(default=0.2, gt=0.0)
-    kl_coef: float = Field(default=0.04, ge=0.0)
+    kl_coef: float = Field(default=0.02, ge=0.0)
     value_loss_coef: float = Field(default=0.0, ge=0.0)
     advantage_eps: float = Field(default=1e-4, gt=0.0)
-    # Dr. GRPO (Liu et al. 2025): mean-centered advantages (Q - mean(Q)) without std division
-    # so unverified partial-credit groups (0.25 vs 0.0) never scale up to the same gradient
-    # magnitude as Malba-verified groups (1.0 vs 0.0).
-    normalize_advantage_std: bool = Field(default=False)
+    # With strict binary symbolic rewards (partial_credit=0.0), vanilla GRPO std normalization
+    # preserves full +/-1.0 reward-to-KL strength without amplifying unverified shortcuts;
+    # set False (--dr-grpo) to reproduce the v6 Dr. GRPO mean-centered ablation.
+    normalize_advantage_std: bool = Field(default=True)
 
     # Critic-free symbolic MCTS-GRPO by default (value_head disabled); set e.g. 50 +
     # value_loss_coef=0.5 to reproduce the Value Head ablation.

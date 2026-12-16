@@ -45,18 +45,18 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--problems-per-step", type=int, default=4)
-    parser.add_argument("--num-inner-epochs", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=1e-6)
+    parser.add_argument("--num-inner-epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=3e-6)
     parser.add_argument("--value-lr", type=float, default=1e-4)
-    parser.add_argument("--kl-coef", type=float, default=0.04)
+    parser.add_argument("--kl-coef", type=float, default=0.02)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
     parser.add_argument("--value-loss-coef", type=float, default=0.0)
     parser.add_argument("--value-head-warmup-steps", type=int, default=1_000_000)
     parser.add_argument("--logprob-chunk-size", type=int, default=256)
     parser.add_argument(
-        "--normalize-advantage-std",
+        "--dr-grpo",
         action="store_true",
-        help="Divide GRPO advantages by group std (vanilla GRPO); default False uses Dr. GRPO mean-centering.",
+        help="Disable std division in GRPO advantages (Dr. GRPO mean-centering); default uses vanilla GRPO / std.",
     )
 
     parser.add_argument("--num-batches", type=int, default=8)
@@ -147,7 +147,7 @@ def main() -> None:
         value_loss_coef=args.value_loss_coef,
         value_head_warmup_steps=args.value_head_warmup_steps,
         logprob_chunk_size=args.logprob_chunk_size,
-        normalize_advantage_std=args.normalize_advantage_std,
+        normalize_advantage_std=not args.dr_grpo,
         eval_interval=args.eval_interval,
         eval_max_problems=args.eval_max_problems,
         save_interval=args.save_interval,
