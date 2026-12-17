@@ -584,6 +584,7 @@ class MCTSGRPOTrainer:
                         "kl_coef": self.config.kl_coef,
                         "normalize_advantage_std": self.config.normalize_advantage_std,
                         "partial_credit": getattr(self.verifier, "partial_credit", None),
+                        "grpo_mode": self.config.search.grpo_mode,
                         "value_loss_coef": self.config.value_loss_coef,
                         "value_head_warmup_steps": self.config.value_head_warmup_steps,
                         "num_batches": self.config.search.num_batches,

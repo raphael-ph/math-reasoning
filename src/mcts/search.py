@@ -1,7 +1,8 @@
 """Batched Virtual-Loss MCTS search driver combining Rust `malba_mcts`, `GemmaPolicyValue`,
 and `MalbaVerifier` (`Malba-RL-v5` + SymPy).
 """
-from typing import Any, List, Optional, Protocol
+import math
+from typing import Any, List, Literal, Optional, Protocol, Set
 
 import malba_mcts
 from pydantic import BaseModel, ConfigDict, Field
@@ -50,6 +51,62 @@ class SearchConfig(BaseModel):
     min_q_std_grpo: float = 0.05
     min_visits_value: int = 2
     malba_samples: Optional[int] = None
+    grpo_mode: Literal["full_path", "step_level"] = "full_path"
+
+
+class TrajectoryGroup(BaseModel):
+    """Full root-to-leaf MCTS trajectory group (duck-type compatible with Rust `PyGrpoGroup`)."""
+
+    parent_id: int = 0
+    prefix_steps: List[str]
+    candidate_steps: List[str]
+    q_values: List[float]
+    visits: List[int] = Field(default_factory=list)
+
+
+def export_terminal_trajectory_groups(
+    tree: Any,
+    question: str,
+    verified_leaf_ids: Set[int],
+    min_q_std: float = 0.05,
+) -> List[TrajectoryGroup]:
+    """Exports one GRPO group containing ALL unique verified terminal root-to-leaf paths.
+
+    Deduplicates by `leaf_id` so re-visited leaves aren't double-counted while preserving
+    100% of distinct completed trajectories (both `<answer>` leaves and depth-cap cutoffs).
+    Drops trees whose terminal leaves have zero reward variance (`std(Q) < min_q_std`).
+    """
+    candidate_steps: List[str] = []
+    q_values: List[float] = []
+    visits: List[int] = []
+
+    for leaf_id in sorted(verified_leaf_ids):
+        path_steps = list(tree.get_path_steps(leaf_id))
+        if len(path_steps) < 2:
+            continue
+        full_solution = "\n".join(path_steps[1:])
+        node = tree.node(leaf_id)
+        candidate_steps.append(full_solution)
+        q_values.append(float(node.q_value) if node.q_value is not None else 0.0)
+        visits.append(int(node.visits))
+
+    if len(candidate_steps) < 2:
+        return []
+
+    mean = sum(q_values) / len(q_values)
+    std = math.sqrt(sum((q - mean) ** 2 for q in q_values) / len(q_values))
+    if std < min_q_std:
+        return []
+
+    return [
+        TrajectoryGroup(
+            parent_id=0,
+            prefix_steps=[question],
+            candidate_steps=candidate_steps,
+            q_values=q_values,
+            visits=visits,
+        )
+    ]
 
 
 class SearchResult(BaseModel):
@@ -87,6 +144,7 @@ def run_mcts_search(
     n_terminal_verifications = 0
     n_verified_correct = 0
     verifications: List[VerificationResult] = []
+    verified_leaf_ids: Set[int] = set()
 
     for _ in range(cfg.num_batches):
         leaves = tree.select_batch(cfg.batch_size)
@@ -110,6 +168,7 @@ def run_mcts_search(
                 num_samples=cfg.malba_samples,
             )
             verifications.append(ver)
+            verified_leaf_ids.add(leaf_id)
             n_terminal_verifications += 1
             if ver.reward >= 1.0:
                 n_verified_correct += 1
@@ -175,15 +234,26 @@ def run_mcts_search(
                             num_samples=cfg.malba_samples,
                         )
                         verifications.append(ver)
+                        verified_leaf_ids.add(cid)
                         n_terminal_verifications += 1
                         if ver.reward >= 1.0:
                             n_verified_correct += 1
                         tree.backpropagate(cid, ver.reward)
 
+    if cfg.grpo_mode == "full_path":
+        grpo_groups: List[Any] = export_terminal_trajectory_groups(
+            tree=tree,
+            question=question,
+            verified_leaf_ids=verified_leaf_ids,
+            min_q_std=cfg.min_q_std_grpo,
+        )
+    else:
+        grpo_groups = tree.export_grpo_groups(cfg.min_visits_grpo, cfg.min_q_std_grpo)
+
     return SearchResult(
         tree=tree,
         best_trajectory=tree.best_terminal_path(),
-        grpo_groups=tree.export_grpo_groups(cfg.min_visits_grpo, cfg.min_q_std_grpo),
+        grpo_groups=grpo_groups,
         value_targets=tree.export_value_targets(cfg.min_visits_value),
         rollout_tokens=rollout_tokens,
         n_expansions=n_expansions,

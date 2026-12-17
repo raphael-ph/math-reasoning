@@ -70,6 +70,13 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Reward for right final answer when Malba fails verification (0.0 = strict binary symbolic reward).",
     )
+    parser.add_argument(
+        "--grpo-mode",
+        type=str,
+        choices=["full_path", "step_level"],
+        default="full_path",
+        help="GRPO group extraction: 'full_path' trains on all unique verified root-to-leaf MCTS paths; 'step_level' uses visited sibling steps.",
+    )
 
     parser.add_argument("--eval-interval", type=int, default=50)
     parser.add_argument("--eval-max-problems", type=int, default=64)
@@ -158,6 +165,7 @@ def main() -> None:
             num_candidates=args.num_candidates,
             max_depth=args.max_depth,
             malba_samples=args.malba_samples,
+            grpo_mode=args.grpo_mode,
         ),
     )
 
