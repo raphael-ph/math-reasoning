@@ -45,8 +45,8 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--problems-per-step", type=int, default=4)
-    parser.add_argument("--num-inner-epochs", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=3e-6)
+    parser.add_argument("--num-inner-epochs", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--value-lr", type=float, default=1e-4)
     parser.add_argument("--kl-coef", type=float, default=0.02)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
