@@ -175,6 +175,75 @@ class TestMctsSearch(unittest.TestCase):
         self.assertIsNotNone(res.best_trajectory)
         self.assertAlmostEqual(res.best_trajectory.q_value, 1.0)
 
+    def test_full_path_mode_keeps_single_visit_terminals_and_deduplicates_revisits(self):
+        """Full-path Tree-GRPO must keep all unique verified terminal trajectories (even with
+        `visits == 1`), deduplicate re-visited leaves, and contrast against `step_level` mode."""
+        solver = _MockGemmaSolver()
+        verifier = MalbaVerifier(
+            num_samples=1,
+            generate_fn=lambda cot, k: [_GOOD_SYMPY if "18" in cot else _BAD_SYMPY] * k,
+        )
+        # 2 batches -> each terminal leaf gets visits == 1 (step_level with min_visits_grpo=2 drops it).
+        res_full = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=solver,
+            verifier=verifier,
+            expected_answer=26.0,
+            config=SearchConfig(
+                num_batches=2,
+                batch_size=2,
+                num_candidates=2,
+                max_depth=4,
+                min_visits_grpo=2,
+                grpo_mode="full_path",
+            ),
+        )
+        res_step = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=solver,
+            verifier=verifier,
+            expected_answer=26.0,
+            config=SearchConfig(
+                num_batches=2,
+                batch_size=2,
+                num_candidates=2,
+                max_depth=4,
+                min_visits_grpo=2,
+                grpo_mode="step_level",
+            ),
+        )
+        self.assertEqual(len(res_step.grpo_groups), 0)
+        self.assertEqual(len(res_full.grpo_groups), 1)
+        grp = res_full.grpo_groups[0]
+        self.assertEqual(grp.prefix_steps, ["Benjamin collects 6 dozen eggs..."])
+        self.assertEqual(len(grp.candidate_steps), 2)
+        self.assertTrue(all("\n" in traj for traj in grp.candidate_steps))
+        self.assertEqual(sorted(grp.q_values), [0.0, 1.0])
+
+        # With more batches (re-visits), leaf_id deduplication still exports exactly 2 unique paths.
+        res_revisit = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=solver,
+            verifier=verifier,
+            expected_answer=26.0,
+            config=SearchConfig(num_batches=6, batch_size=2, num_candidates=2, max_depth=4, grpo_mode="full_path"),
+        )
+        self.assertGreater(res_revisit.n_terminal_verifications, 2)
+        self.assertEqual(len(res_revisit.grpo_groups[0].candidate_steps), 2)
+
+    def test_full_path_mode_drops_zero_variance_trees(self):
+        """If every verified terminal trajectory gets the same reward (all 0.0), export 0 groups."""
+        solver = _MockGemmaSolver()
+        verifier = MalbaVerifier(num_samples=1, generate_fn=lambda cot, k: [_BAD_SYMPY] * k)
+        res = run_mcts_search(
+            question="Benjamin collects 6 dozen eggs...",
+            solver=solver,
+            verifier=verifier,
+            expected_answer=999.0,
+            config=SearchConfig(num_batches=3, batch_size=2, num_candidates=2, max_depth=4, grpo_mode="full_path"),
+        )
+        self.assertEqual(len(res.grpo_groups), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
