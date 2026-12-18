@@ -53,7 +53,7 @@ from src.mcts.malba_verifier import (
     VerificationResult,
     _numbers_match,
     score_verification,
-    strip_tags_and_answer,
+    strip_reasoning_tags,
 )
 from src.mcts.search import SearchConfig, run_mcts_search
 from src.utils.logger import get_logger
@@ -115,7 +115,7 @@ class BlindMCVerifier:
             return VerificationResult(reward=0.0)
 
         k = num_samples or self.base_verifier.num_samples
-        clean_cot = strip_tags_and_answer(solution_text)
+        clean_cot = strip_reasoning_tags(solution_text)
         sympy_codes = self.base_verifier._generate_sympy(clean_cot, num_samples=k)
         # Reuse Malba's exact execution + AST + input-jitter consensus pipeline.
         res = score_verification(solution_text, sympy_codes, expected_answer=None)
