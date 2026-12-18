@@ -81,5 +81,12 @@ prepare-gemma-dataset:
 train-gemma-mcts:
 	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run --no-sync -m scripts.train_gemma_mcts $(if $(STEPS),--max-steps $(STEPS),) $(if $(PROBLEMS),--problems-per-step $(PROBLEMS),) $(if $(EVAL_MAX),--eval-max-problems $(EVAL_MAX),) $(if $(RUN),--run-name $(RUN),) $(if $(NO_MLFLOW),--no-mlflow,)
 
+# --- Stage 2 Blind Benchmark Evaluation (GSM8K, MATH-500, ENEM, FUVEST, UNICAMP) ---
+# Examples:
+#   make eval-stage2 BENCHMARKS="enem fuvest unicamp" ARMS="gemma_base_cot gemma_rl_cot gemma_base_mcts gemma_rl_mcts"
+#   make eval-stage2 BENCHMARKS="gsm8k math500" ARMS="qwen25_math_1.5b qwen25_1.5b deepseek_r1_1.5b"
+eval-stage2:
+	uv run --no-sync -m scripts.eval_gemma_malba $(if $(ARMS),--arms $(ARMS),) $(if $(BENCHMARKS),--benchmarks $(BENCHMARKS),) $(if $(CHECKPOINT),--checkpoint $(CHECKPOINT),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(NO_MLFLOW),--no-mlflow,)
+
 mlflow-ui:
 	mlflow ui --backend-store-uri sqlite:///mlruns.db --port 5000
