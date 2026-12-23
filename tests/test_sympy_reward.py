@@ -4,6 +4,7 @@ from src.rewards.sympy_execution import (
     SympyRewardFn,
     is_computed_answer,
     is_input_dependent,
+    run_sympy_completion,
     sympy_reward,
 )
 
@@ -136,6 +137,32 @@ class TestSympyRewardAntiHack(unittest.TestCase):
         )
         self.assertTrue(is_input_dependent(code, 8.0))
         self.assertEqual(sympy_reward("prompt", code, {"code_output": 8.0}), 2.0)
+
+    def test_pure_math_stdlib_imports_and_builtins_allowed(self):
+        code_math = (
+            "from math import comb\n"
+            "n = 8\n"
+            "k = 6\n"
+            "ans = comb(n, k) * (3 / 5) ** 2 * (-1 / 2) ** 6\n"
+            "print(ans)\n"
+        )
+        self.assertEqual(sympy_reward("prompt", code_math, {"code_output": 63 / 400}), 2.0)
+
+        code_iter = (
+            "import itertools\n"
+            "from fractions import Fraction\n"
+            "vals = list(reversed([1, 2, 3, 4]))\n"
+            "ans = sum(Fraction(a, b) for a, b in itertools.combinations(vals, 2))\n"
+            "print(ans)\n"
+        )
+        res = run_sympy_completion(code_iter)
+        self.assertTrue(res.ran, res.error)
+
+    def test_unsafe_imports_remain_blocked(self):
+        for mod in ("os", "sys", "subprocess", "pathlib", "socket"):
+            res = run_sympy_completion(f"import {mod}\nprint(1)\n")
+            self.assertFalse(res.ran, f"Expected import of {mod} to be blocked")
+            self.assertIn("ImportError", res.error or "")
 
 
 if __name__ == "__main__":

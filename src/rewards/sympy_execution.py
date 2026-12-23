@@ -31,19 +31,31 @@ ABS_TOL = 1e-6
 # used to climb back out to the real builtins. Exception names are included so a
 # try/except in generated code doesn't NameError on e.g. ZeroDivisionError.
 _ALLOWED_BUILTIN_NAMES = (
-    "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "isinstance",
-    "len", "list", "max", "min", "pow", "print", "range", "round", "set", "sorted",
-    "str", "sum", "tuple", "type", "zip",
+    "abs", "all", "any", "bool", "complex", "dict", "divmod", "enumerate", "float", "int",
+    "isinstance", "len", "list", "max", "min", "pow", "print", "range", "reversed", "round",
+    "set", "sorted", "str", "sum", "tuple", "type", "zip",
     "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
     "ZeroDivisionError", "ArithmeticError", "OverflowError", "StopIteration",
 )
 
+# Pure-math / pure-data stdlib modules (zero filesystem, network, process, or OS access)
+# needed for competition-level combinatorics, number theory, and rational arithmetic.
+_ALLOWED_IMPORT_ROOTS = frozenset({
+    "sympy",
+    "math",
+    "cmath",
+    "fractions",
+    "decimal",
+    "itertools",
+    "functools",
+    "collections",
+})
+
 
 def _restricted_import(name: str, *args, **kwargs):
-    """Only `sympy` (and its submodules) may be imported from sandboxed code — this is
-    what lets the completion's own `import sympy as sp` line succeed despite `sp` also
-    being pre-bound in the namespace below, while still blocking `import os` etc."""
-    if name.split(".")[0] != "sympy":
+    """Only pure-math modules in `_ALLOWED_IMPORT_ROOTS` (and their submodules) may be
+    imported from sandboxed code, while still blocking `os`, `sys`, `subprocess`, etc."""
+    if name.split(".")[0] not in _ALLOWED_IMPORT_ROOTS:
         raise ImportError(f"import of '{name}' is not allowed in sandboxed execution")
     return builtins.__import__(name, *args, **kwargs)
 
