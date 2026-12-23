@@ -116,8 +116,11 @@ class ArenaModelSpec:
 ARENA_MODELS: Dict[str, ArenaModelSpec] = {
     # --- Local 178M Malba Formalizer ablation ladder ---
     "malba-instruct-v3": ArenaModelSpec("malba-instruct-v3", "local", "models/sft/formalizer_v3/final_model.pt"),
+    "malba-instruct-v4": ArenaModelSpec("malba-instruct-v4", "local", "models/sft/formalizer_v4/final_model.pt"),
+    "malba-instruct-v4-best": ArenaModelSpec("malba-instruct-v4-best", "local", "models/sft/formalizer_v4/best_model.pt"),
     "malba-RL-v4": ArenaModelSpec("malba-RL-v4", "local", "models/grpo/formalizer_v4/best_model.pt"),
     "malba-RL-v5": ArenaModelSpec("malba-RL-v5", "local", "models/grpo/formalizer_v5/best_model.pt"),
+    "malba-RL-v6": ArenaModelSpec("malba-RL-v6", "local", "models/grpo/formalizer_v6/best_model.pt"),
     # --- Open-weight HF baselines (small -> 7B) ---
     "gemma_3_270m": ArenaModelSpec("gemma_3_270m", "hf", "google/gemma-3-270m-it"),
     "qwen25_coder_0.5b": ArenaModelSpec("qwen25_coder_0.5b", "hf", "Qwen/Qwen2.5-Coder-0.5B-Instruct"),
