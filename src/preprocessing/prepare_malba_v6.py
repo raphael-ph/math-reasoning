@@ -38,8 +38,10 @@ import argparse
 import glob
 import json
 import multiprocessing as mp
+from multiprocessing import connection as mp_connection
 import random
 import re
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -242,6 +244,155 @@ def verify_tir_row(payload: Tuple[str, str]) -> Tuple[str, Optional[Dict[str, An
         return "fail_unexpected", None
 
 
+def _worker_loop(conn, fn) -> None:
+    """Persistent worker loop processing one payload at a time over a Pipe.
+
+    Periodically clears SymPy's global LRU cache so long-lived workers do not leak RAM.
+    """
+    from sympy.core.cache import clear_cache
+
+    conn.send("ready")
+    processed = 0
+    while True:
+        try:
+            payload = conn.recv()
+        except EOFError:
+            break
+        if payload is None:
+            break
+        res = fn(payload)
+        conn.send(res)
+        processed += 1
+        if processed % 200 == 0:
+            clear_cache()
+
+
+def run_supervised_workers(
+    payloads: List[Any],
+    worker_fn,
+    num_workers: int,
+    row_timeout_s: float = 12.0,
+    max_tasks_per_worker: int = 1000,
+):
+    """Runs `worker_fn` across `num_workers` forked processes with hard per-row kill+respawn.
+
+    Unlike `multiprocessing.Pool.imap_unordered`, if a row triggers a C-level hang (e.g.
+    mpmath/numpy/SymPy big-int ignoring SIGALRM) or gets OOM-killed (`SIGKILL`), only that
+    single row is skipped as `fail_worker_timeout`/`fail_worker_crash` and the worker is
+    immediately killed and replaced — preventing worker starvation and end-of-pool hangs.
+    """
+    if not payloads:
+        return
+    ctx = mp.get_context("spawn")
+
+    def _spawn():
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        proc = ctx.Process(target=_worker_loop, args=(child_conn, worker_fn), daemon=True)
+        proc.start()
+        child_conn.close()
+        if not parent_conn.poll(30.0) or parent_conn.recv() != "ready":
+            proc.kill()
+            proc.join(timeout=1.0)
+            raise RuntimeError("Worker failed to initialize within 30s")
+        return {"proc": proc, "conn": parent_conn, "busy": False, "started": 0.0, "done": 0}
+
+    def _shutdown(w, force: bool = False) -> None:
+        try:
+            if not force and w["proc"].is_alive():
+                w["conn"].send(None)
+        except Exception:
+            pass
+        try:
+            w["conn"].close()
+        except Exception:
+            pass
+        if force and w["proc"].is_alive():
+            w["proc"].kill()
+        w["proc"].join(timeout=1.0)
+        if w["proc"].is_alive():
+            w["proc"].kill()
+            w["proc"].join(timeout=1.0)
+
+    workers = [_spawn() for _ in range(min(num_workers, len(payloads)))]
+    it = iter(payloads)
+    exhausted = False
+
+    def _dispatch(w) -> None:
+        nonlocal exhausted
+        if exhausted or w["busy"]:
+            return
+        try:
+            item = next(it)
+        except StopIteration:
+            exhausted = True
+            return
+        try:
+            w["conn"].send(item)
+            w["busy"] = True
+            w["started"] = time.monotonic()
+        except Exception:
+            _shutdown(w, force=True)
+            w.update(_spawn())
+            w["conn"].send(item)
+            w["busy"] = True
+            w["started"] = time.monotonic()
+
+    try:
+        for w in workers:
+            _dispatch(w)
+
+        while any(w["busy"] for w in workers):
+            busy_by_conn = {w["conn"]: w for w in workers if w["busy"]}
+            ready = mp_connection.wait(list(busy_by_conn.keys()), timeout=0.5)
+            for conn in ready:
+                w = busy_by_conn[conn]
+                try:
+                    result = conn.recv()
+                except EOFError:
+                    _shutdown(w, force=True)
+                    yield "fail_worker_crash", None
+                    if not exhausted:
+                        w.update(_spawn())
+                        _dispatch(w)
+                    else:
+                        w["busy"] = False
+                    continue
+
+                w["busy"] = False
+                w["done"] += 1
+                yield result
+
+                if not exhausted:
+                    if w["done"] >= max_tasks_per_worker:
+                        _shutdown(w, force=False)
+                        w.update(_spawn())
+                    _dispatch(w)
+
+            now = time.monotonic()
+            for w in workers:
+                if not w["busy"]:
+                    continue
+                if not w["proc"].is_alive():
+                    _shutdown(w, force=True)
+                    yield "fail_worker_crash", None
+                    if not exhausted:
+                        w.update(_spawn())
+                        _dispatch(w)
+                    else:
+                        w["busy"] = False
+                elif now - w["started"] > row_timeout_s:
+                    _shutdown(w, force=True)
+                    yield "fail_worker_timeout", None
+                    if not exhausted:
+                        w.update(_spawn())
+                        _dispatch(w)
+                    else:
+                        w["busy"] = False
+    finally:
+        for w in workers:
+            _shutdown(w, force=True)
+
+
 def load_metamath_replay(
     metamath_dir: Path,
     split_subdir: str,
@@ -393,21 +544,22 @@ def main() -> None:
     tir_verified: List[Dict[str, Any]] = []
 
     if args.workers > 1:
-        ctx = mp.get_context("fork")
-        with ctx.Pool(processes=args.workers) as pool:
-            for idx, (status, rec) in enumerate(pool.imap_unordered(verify_tir_row, tir_payloads, chunksize=32), 1):
-                tir_stats[status] += 1
-                if rec is not None:
-                    comp_len = len(tokenizer.encode(f" <|assistant|> {rec['output']}").ids)
-                    if comp_len < context_size + 1:
-                        tir_verified.append(rec)
-                    else:
-                        tir_stats["dropped_too_long_completion"] += 1
-                if idx % 5_000 == 0 or idx == len(tir_payloads):
-                    _logger.info(
-                        f"  [TIR {idx:,}/{len(tir_payloads):,}] verified={len(tir_verified):,} "
-                        f"({len(tir_verified)/idx:.1%})"
-                    )
+        for idx, (status, rec) in enumerate(
+            run_supervised_workers(tir_payloads, verify_tir_row, num_workers=args.workers), 1
+        ):
+            tir_stats[status] += 1
+            if rec is not None:
+                comp_len = len(tokenizer.encode(f" <|assistant|> {rec['output']}").ids)
+                if comp_len < context_size + 1:
+                    tir_verified.append(rec)
+                else:
+                    tir_stats["dropped_too_long_completion"] += 1
+            if idx % 5_000 == 0 or idx == len(tir_payloads):
+                _logger.info(
+                    f"  [TIR {idx:,}/{len(tir_payloads):,}] verified={len(tir_verified):,} "
+                    f"({len(tir_verified)/idx:.1%}) timeouts={tir_stats['fail_worker_timeout']} "
+                    f"crashes={tir_stats['fail_worker_crash']}"
+                )
     else:
         for idx, payload in enumerate(tir_payloads, 1):
             status, rec = verify_tir_row(payload)

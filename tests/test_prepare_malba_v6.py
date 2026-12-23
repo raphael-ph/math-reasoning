@@ -8,6 +8,7 @@ from tokenizers import Tokenizer
 
 from src.preprocessing.prepare_malba_v6 import (
     ContaminationFilter,
+    run_supervised_workers,
     strip_metamath_answer_tail,
     strip_tir_to_prose_cot,
     verify_tir_row,
@@ -15,6 +16,17 @@ from src.preprocessing.prepare_malba_v6 import (
 )
 from src.trainer.grpo import GRPOPromptDataset
 from src.trainer.sft import SFTFormalizerDataset
+
+
+def _flaky_worker_for_test(item):
+    import os
+    import time
+
+    if item == "hang":
+        time.sleep(60)
+    if item == "crash":
+        os._exit(1)
+    return "pass", {"val": item}
 
 
 class TestPrepareMalbaV6(unittest.TestCase):
@@ -100,6 +112,21 @@ class TestPrepareMalbaV6(unittest.TestCase):
             prompt, meta = grpo_ds[0]
             self.assertEqual(prompt, "<|bos|> <|user|> Find 6*7 <|assistant|>")
             self.assertEqual(meta["code_output"], 42.0)
+
+    def test_supervised_workers_recover_from_hang_and_crash(self):
+        results = list(
+            run_supervised_workers(
+                ["ok1", "hang", "crash", "ok2", "ok3"],
+                _flaky_worker_for_test,
+                num_workers=2,
+                row_timeout_s=0.6,
+                max_tasks_per_worker=2,
+            )
+        )
+        statuses = [s for s, _ in results]
+        self.assertEqual(statuses.count("pass"), 3)
+        self.assertEqual(statuses.count("fail_worker_timeout"), 1)
+        self.assertEqual(statuses.count("fail_worker_crash"), 1)
 
 
 if __name__ == "__main__":
