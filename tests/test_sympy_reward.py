@@ -164,6 +164,24 @@ class TestSympyRewardAntiHack(unittest.TestCase):
             self.assertFalse(res.ran, f"Expected import of {mod} to be blocked")
             self.assertIn("ImportError", res.error or "")
 
+    def test_slow_exception_str_does_not_leak_timeout(self):
+        """Regression test: if an exception's __str__ hangs (e.g. SymPy lazy Relational
+        TypeError calling evalf()), SIGALRM must not escape run_sympy_completion."""
+        from unittest.mock import patch
+
+        class SlowErr(Exception):
+            def __str__(self):
+                while True:
+                    pass
+
+        def _raise_slow():
+            raise SlowErr()
+
+        with patch.dict("src.rewards.sympy_execution._SAFE_BUILTINS", {"_raise_slow": _raise_slow}):
+            res = run_sympy_completion("_raise_slow()\n", timeout=1)
+        self.assertFalse(res.ran)
+        self.assertEqual(res.error, "SlowErr")
+
 
 if __name__ == "__main__":
     unittest.main()

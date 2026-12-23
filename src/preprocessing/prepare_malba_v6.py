@@ -198,45 +198,48 @@ def build_contamination_filter(
 
 def verify_tir_row(payload: Tuple[str, str]) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Worker-safe verifier for a single `(problem, solution)` row from `AI-MO/NuminaMath-TIR`."""
-    problem, solution = payload
-    bx = extract_last_boxed(solution or "")
-    expected = parse_numeric_latex(bx) if bx is not None else None
-    if expected is None:
-        return "skip_non_numeric_boxed", None
+    try:
+        problem, solution = payload
+        bx = extract_last_boxed(solution or "")
+        expected = parse_numeric_latex(bx) if bx is not None else None
+        if expected is None:
+            return "skip_non_numeric_boxed", None
 
-    blocks = _PYTHON_BLOCK_RE.findall(solution or "")
-    if not blocks:
-        return "skip_no_python", None
+        blocks = _PYTHON_BLOCK_RE.findall(solution or "")
+        if not blocks:
+            return "skip_no_python", None
 
-    code = blocks[-1].strip()
-    if not code:
-        return "skip_empty_code", None
+        code = blocks[-1].strip()
+        if not code:
+            return "skip_empty_code", None
 
-    exec_res = run_sympy_completion(code)
-    if not exec_res.ran:
-        return "fail_exec", None
-    if not is_computed_answer(code):
-        return "fail_ast", None
+        exec_res = run_sympy_completion(code)
+        if not exec_res.ran:
+            return "fail_exec", None
+        if not is_computed_answer(code):
+            return "fail_ast", None
 
-    pred = _parse_last_number(exec_res.stdout)
-    if pred is None:
-        return "fail_non_numeric_stdout", None
+        pred = _parse_last_number(exec_res.stdout)
+        if pred is None:
+            return "fail_non_numeric_stdout", None
 
-    tol = max(ABS_TOL, REL_TOL * max(1.0, abs(expected)))
-    if abs(pred - expected) > tol:
-        return "fail_wrong_numeric", None
+        tol = max(ABS_TOL, REL_TOL * max(1.0, abs(expected)))
+        if abs(pred - expected) > tol:
+            return "fail_wrong_numeric", None
 
-    if not is_input_dependent(code, pred):
-        return "fail_perturbation", None
+        if not is_input_dependent(code, pred):
+            return "fail_perturbation", None
 
-    prompt_text = strip_tir_to_prose_cot(problem, solution)
-    return "pass", {
-        "answer": prompt_text,
-        "output": f"{code}\n{EOT_TOKEN}",
-        "code_output": float(expected),
-        "source": "numinamath_tir",
-        "_norm_problem": normalize_question(problem),
-    }
+        prompt_text = strip_tir_to_prose_cot(problem, solution)
+        return "pass", {
+            "answer": prompt_text,
+            "output": f"{code}\n{EOT_TOKEN}",
+            "code_output": float(expected),
+            "source": "numinamath_tir",
+            "_norm_problem": normalize_question(problem),
+        }
+    except BaseException:
+        return "fail_unexpected", None
 
 
 def load_metamath_replay(

@@ -107,7 +107,16 @@ def run_sympy_completion(code: str, timeout: int = EXEC_TIMEOUT_SECONDS) -> Exec
     except BaseException as e:
         # BaseException (not Exception): generated code raising SystemExit/KeyboardInterrupt
         # must still be scored as "didn't run", never propagate out of the reward function.
-        return ExecutionResult(ran=False, stdout=buffer.getvalue(), error=f"{type(e).__name__}: {e}")
+        # Guard `str(e)` with a 1s alarm: SymPy lazy exceptions (e.g. Relational TypeError)
+        # call `sstr()` / `evalf()` inside `__str__`, which can hang or trigger SIGALRM.
+        try:
+            signal.alarm(1)
+            err_msg = f"{type(e).__name__}: {e}"
+        except BaseException:
+            err_msg = type(e).__name__
+        finally:
+            signal.alarm(0)
+        return ExecutionResult(ran=False, stdout=buffer.getvalue(), error=err_msg)
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old_handler)
