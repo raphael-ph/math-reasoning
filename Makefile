@@ -55,7 +55,7 @@ prepare-malba-v6:
 	uv run --no-sync -m src.preprocessing.prepare_malba_v6 --workers $(if $(WORKERS),$(WORKERS),8)
 
 sft-malba-v6:
-	uv run --no-sync -m scripts.train_sft \
+	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run --no-sync -m scripts.train_sft \
 		--base-model $(BASE_MODEL) \
 		--corpus-path data/posttraining/malba_v6 \
 		--final-model-path models/sft/formalizer_v4/final_model.pt \

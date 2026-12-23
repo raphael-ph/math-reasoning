@@ -259,10 +259,9 @@ class SFTTrainer(BaseTrainer):
                         }, checkpoint_path)
                         _logger.info(f"Local checkpoint saved: {checkpoint_path}")
     
-                        signature = infer_signature(
-                            xb.cpu().numpy(),
-                            self.model(xb, yb)[0].detach().cpu().numpy()
-                        )
+                        with torch.no_grad(), torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                            sample_out = self.model(xb[:1], yb[:1])[0].float().cpu().numpy()
+                        signature = infer_signature(xb[:1].cpu().numpy(), sample_out)
                         mlflow.pytorch.log_model(
                             pytorch_model=self.model,
                             artifact_path=f"checkpoint_step_{i}",
@@ -389,6 +388,8 @@ class SFTTrainer(BaseTrainer):
             out[f"{split}_ppl"] = torch.exp(mean_loss).item()
 
         self.model.train()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return out
 
 if __name__ == "__main__":
