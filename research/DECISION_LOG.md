@@ -1104,3 +1104,74 @@ bootstrapping turned on at step 50:
 - **`val_raw_accuracy = 57.81%`**, **`val_unverified_correct_rate = 26.56%`** (-1.56 pts cleaner).
 - **`val_best_q_mean = 0.4107`** (all-time high; +16.8% relative over `v3` step 50's `0.3516`).
 - `mean_kl = 0.0108`, `grad_norm = 26.25`, zero tag corruption.
+
+---
+
+## 2026-12-18 / 2026-12-22 — Stage 2 Full-Path Tree-GRPO (`gemma_malba_v8`), Blind Benchmarks (`Stage2_Benchmark_Arena`), and Pivot to `Malba-v6`
+
+### 1. Stage 2 RL Iterations (`gemma_malba_v6` → `v8`, `Gemma_Malba_MCTS_GRPO`, Exp 14)
+- **`gemma_malba_v6` (`3c15cf4d`, Dr. GRPO + `0.25` partial credit):** Flat/degraded (`28.1% → 32.8% → 23.4%`); stopped.
+- **`gemma_malba_v7` (`b8b07483`, step-level binary `0.0`, `kl=0.02`, `lr=1e-6`, `mu=1`):** First attempt at `lr=3e-6, mu=2` hit step-0 KL explosion (`mean_kl=5.5e10`, `grad_norm=1.56e13`) on Adafactor without warmup; reverted to `lr=1e-6, mu=1` (`e37d312`). Ran 253 steps stably but flat (`26.6% → 25.0%`), accumulating only `94.8k` trained tokens because step-level `export_grpo_groups(min_visits=2)` dropped ~90% of generated paths.
+- **`gemma_malba_v8` (`1a378257`, Full-Path Tree-GRPO `export_terminal_trajectory_groups`, `8a704ff`, `0a0978c`):** Replaced step-level pruning with full root-to-leaf deduplicated terminal trajectory groups (up to 16 paths/tree, zero-variance filtering). Completed all **500 steps** cleanly (`2,019,153` trained tokens — **21× denser signal**, zero OOM); `best_model/` saved at `29.69%` `val_verified_rate` / `0.352` `best_q_mean`.
+
+### 2. Blind External Evaluation (`scripts/eval_gemma_malba.py`, `Stage2_Benchmark_Arena`, Exp 15)
+Evaluated base vs. `v8` (both greedy CoT and blind MCTS with `malba-RL-v5` `k=3` majority verification) against same-size open baselines on unseen English holdouts and Brazilian math exams:
+
+| Arm | GSM8K (`n=100`) | MATH-500 (`n=100`) | EN Macro | ENEM 22–23 (`n=57`) | FUVEST 22–25 (`n=20`) | UNICAMP 22–25 (`n=32`) | BR Macro |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `qwen25_math_1.5b` | 86.0% | 57.0% | 71.5% | 19.3% | 45.0% | 43.8% | 36.0% |
+| `deepseek_r1_1.5b` (1536 cap) | 57.0% | 36.0% | 46.5% | 33.3% | 40.0% | 28.1% | 33.8% |
+| `qwen25_1.5b` | — | — | — | 31.6% | 35.0% | 28.1% | 31.6% |
+| `gemma_base_mcts` | 43.0% | 34.0% | 38.5% | 24.6% | 10.0% | 31.3% | 21.9% |
+| `gemma_rl_mcts` (`v8`) | 40.0% | 36.0% | 38.0% | 28.1% | 5.0% | 28.1% | 20.4% |
+| **`gemma_rl_cot` (`v8`, NO search)** | **43.0%** | **32.0%** | **37.5%** | 31.6% | 20.0% | 9.4% | 20.3% |
+| `gemma_base_cot` | 35.0% | 27.0% | 31.0% | 26.3% | 25.0% | 15.6% | 22.3% |
+| `qwen25_0.5b` | — | — | — | 19.3% | 15.0% | 12.5% | 15.6% |
+
+**Diagnostic takeaways:**
+1. **Genuine search-to-policy distillation on English:** Full-Path Tree-GRPO (`v8`) lifted greedy CoT (zero search, ~350 avg tokens) by **`+8.0 pts` on GSM8K (`35% → 43%`)** and **`+5.0 pts` on MATH-500 (`27% → 32%`)**, capturing **87% of the blind MCTS gain (`38.5%`) at 17× fewer tokens**. This gain was invisible during training because `evaluate()` only measured MCTS.
+2. **Stage 1 Verifier bottleneck (`Malba-RL-v5`):**
+   - **Portuguese gap:** `Malba-RL-v5` had `0%` Portuguese training → only `3–20%` verified rate on ENEM/FUVEST/UNICAMP, causing noisy MC selection that degraded FUVEST (`25% → 5–10%`). Agreed remedy for Stage 2 eval: prompt Gemma to solve Portuguese exams using **English CoT** (standard MGSM protocol, Shi et al., ICLR 2023).
+   - **Hard-MATH ceiling:** `Malba-RL-v5` was trained on only `15k` mostly-GSM8K MetaMathQA rows (`51.8%` MATH Pass@1, `44%` MATH-500 verification rate in English MCTS), starving Gemma of reliable reward signal on competition-level math.
+3. **Stage 2 data starvation:** Even with Full-Path Tree-GRPO, `2.02M` trained tokens over 500 steps is thin when verifier noise is high.
+
+**Strategic decision:** Pause Stage 2 and upgrade Stage 1 **`Malba-RL-v5` → `Malba-v6`** on a much larger, hard-MATH-heavy, 100% answer-stripped corpus before returning to Gemma MCTS-GRPO.
+
+---
+
+## 2026-12-23 — Stage 1 Upgrade (`Malba-v6`): Hard-MATH Corpus, Fresh SFT (`malba-instruct-v4`), and Launching 5,000-Step GRPO (`malba-RL-v6`)
+
+### 1. Sandbox, Pipeline & Dataset Engineering
+- **Pure-math stdlib allowlist (`294b7a7`, `src/rewards/sympy_execution.py`):** Allowed `math`, `cmath`, `fractions`, `decimal`, `itertools`, `functools`, `collections` and builtins `complex`, `divmod`, `reversed` (while keeping `os`/`sys`/`subprocess`/`socket` strictly blocked) to support competition-math SymPy/combinatorics code.
+- **SIGALRM exception-stringification fix (`1e2c6fd`):** Guarded `str(e)` inside `run_sympy_completion`'s `except BaseException` with a 1s alarm fallback to `type(e).__name__` after SymPy's lazy `Relational TypeError.__str__` triggered `evalf()` and leaked `_Timeout` out of a worker.
+- **Supervised `spawn` worker pool (`78bdba6`, `src/preprocessing/prepare_malba_v6.py`):** Replaced `Pool.imap_unordered` with `run_supervised_workers(..., row_timeout_s=12.0, max_tasks_per_worker=1000)` + periodic `sympy.core.cache.clear_cache()`, eliminating C-level hang worker starvation (cleanly skipped `55` hung TIR rows, `0` crashes, steady ~34s/5k rows).
+- **Sorted multi-shard loading + empty-target guard (`e9439f5`, `src/trainer/sft.py`, `src/trainer/grpo.py`):** Caught an unsorted `glob.glob("*.parquet")` bug on Linux ext4 that caused an early `sft_v4` run to cross from `shard_0000` straight into empty-output GRPO rows at exact step `22,000 / 16 = 1,375` (`val_loss` spike `0.4055 → 0.8390`). Fixed with `sorted(glob.glob(...))` in both datasets plus an upfront empty-`output` guard in `SFTFormalizerDataset`.
+- **SFT VRAM & disk hygiene (`1acbe93`, `e0a3c4b`):** Added `Formalizer_Finetuning_v4`, `--checkpoint-interval 2500`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, post-eval `torch.cuda.empty_cache()`, and `torch.no_grad()` on `xb[:1]` for `infer_signature`.
+
+### 2. Zero-Contamination Corpus (`data/posttraining/malba_v6/manifest.json`)
+Built `145,840` 100% answer-stripped rows with programmatic exact + 8-gram decontamination against GSM8K-test, MATH-500, ENEM, BLUEX, the 2,000-row Formalization Arena holdout, and Gemma's `val.parquet` (**`1,205` leaks caught & dropped**: `628` TIR + `577` CoT):
+- **SFT (`45,841` total; `42,841` train / `3,000` val):** `30,841` `AI-MO/NuminaMath-TIR` rows verified end-to-end through `SympyRewardFn` (exec + AST + numeric match + input-perturbation) + `15,000` answer-stripped `metamath_sympy` SFT replay (`67.3%` competition math / `32.7%` MetaMath; `3.1×` larger than `v3`).
+- **GRPO (`99,999` total; `96,999` train / `3,000` val):** `85,000` hard `AI-MO/NuminaMath-CoT` prompts (`38.5k` `orca_math`, `30.6k` `synthetic_math`, `12.8k` `cn_k12`, `1.9k` `olympiads`, `903` `synthetic_amc`, `242` `aops_forum`, `26` `amc_aime`; strictly excluding `gsm8k`/`math` for `0.00%` overlap with Stage 2 Gemma) + `14,999` answer-stripped `metamath_sympy` GRPO replay (`6.7×` larger than `v5`).
+
+### 3. Fresh SFT Results (`Formalizer_Finetuning_v4`, `adorable-penguin-235`)
+Trained fresh from pretrained 178M base (`models/formalizer/best_model.pt`) for `20,000` steps (`batch_size=16`, `~7.5` epochs, `lr=3e-5`, `7.68h`, zero spikes/OOM):
+- `val_loss`: `1.2349` (step 0) → **`0.3416`** (`val_ppl=1.41`, best at step 13,200 / `4.9` ep) → `0.3505` (`train_loss=0.1280`, final at step 20,000 / `7.5` ep).
+
+**Formalization Arena SFT Ablation (`STRIP_ANSWER=1`, `Formalization_Arena`):**
+
+| Model | Split / Mode | Exec | Pass@1 | `pass@8` | GSM8K `P@1` / `P@8` | MATH `P@1` / `P@8` | MATH Exec |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `malba-instruct-v3` | `n=500` greedy | 88.0% | 54.0% | — | 56.7% / — | 40.5% / — | 78.6% |
+| `malba-instruct-v4-best` (13.2k) | `n=500` greedy | 87.2% | 43.6% | — | 45.2% / — | 35.7% / — | 83.3% |
+| **`malba-instruct-v4` (20k)** | **`n=500` greedy** | **90.0%** | 47.8% | — | 48.6% / — | **44.1% (+3.6)** / — | **90.5% (+11.9)** |
+| `malba-RL-v5` (post-RL ref) | `n=500` greedy | 96.6% | 67.0% | — | 70.0% / — | 52.4% / — | 94.1% |
+| `malba-instruct-v3` | `n=250` `k=8` (`T=0.8`) | 87.5% | 51.2% | 75.2% | 54.7% / 78.2% | 32.1% / **59.0%** | 77.6% |
+| **`malba-instruct-v4` (20k)** | **`n=250` `k=8` (`T=0.8`)** | 87.2% | 43.1% | **75.6%** | 46.2% / 76.3% | 26.6% / **`71.8% (+12.8)`** | 77.9% |
+| `malba-RL-v5` (post-RL ref) | `n=250` `k=8` (`T=0.8`) | 96.8% | 67.3% | 85.2% | 72.0% / 87.2% | 42.0% / 74.4% | 92.6% |
+
+**Key scientific findings:**
+1. **InstructGPT checkpoint confirmation:** `final_model.pt` (20k, mild overfit) outperformed `best_model.pt` (13.2k, lowest val loss) across every metric — **`+8.3 pts` on MATH (`35.7% → 44.1%`)**, `+3.4` GSM8K, `+2.8` Exec.
+2. **High-entropy `pass@8` expansion on MATH:** While `v4` trailed `v3` on single-sample GSM8K (`48.6%` vs `56.7%`, expected since `v3` overfit 12.8 epochs on 83% GSM8K vs. `v4`'s 7.5 epochs on 67% hard `NuminaMath-TIR`), `v4` delivered **`+11.9 pts` greedy MATH execution (`78.6% → 90.5%`)**, **`+3.6 pts` greedy MATH Pass@1 (`40.5% → 44.1%`)**, and a massive **`+12.8 pts` jump in `math_pass_at_8` (`59.0% → 71.8%`)** — nearly matching post-RL `malba-RL-v5` (`74.4%`) *before any RL*. Because GRPO sharpens `pass@1` toward SFT's `pass@k` boundary, `v4` provides a dramatically stronger starting distribution for RL.
+
+### 4. Decision: Launch 5,000-Step GRPO (`Formalizer_GRPO_v6` / `malba-RL-v6`)
+Proceed directly to Phase 2 GRPO from `models/sft/formalizer_v4/final_model.pt` with **`ITERS=5000`** (`40,000` unique prompts / `320,000` rollouts, zero prompt repetition out of `96,999` train prompts, `group_size=8`, `lr=3e-6`, `kl_coef=0.02`, `num_inner_epochs=2`, ~4.5 days on RTX 5070 Ti) to avoid data starvation and distill `v4`'s high-entropy `pass@8` boundary into strong `pass@1` & `pass@8` across both GSM8K (`53.5k` Orca-Math + MetaMath) and hard competition MATH (`46.5k` Synthetic-Math / CN-K12 / Olympiads).
