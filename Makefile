@@ -50,6 +50,28 @@ SFT_MODEL ?= models/sft/formalizer_v3/final_model.pt
 grpo-formalizer:
 	uv run -m scripts.train_grpo --sft-model $(SFT_MODEL)
 
+# --- Malba-v6 (Hard MATH NuminaMath-TIR SFT + NuminaMath-CoT GRPO, 100% answer-stripped) ---
+prepare-malba-v6:
+	uv run --no-sync -m src.preprocessing.prepare_malba_v6 --workers $(if $(WORKERS),$(WORKERS),8)
+
+sft-malba-v6:
+	uv run --no-sync -m scripts.train_sft \
+		--base-model $(BASE_MODEL) \
+		--corpus-path data/posttraining/malba_v6 \
+		--final-model-path models/sft/formalizer_v4/final_model.pt \
+		--max-iters $(if $(ITERS),$(ITERS),20000)
+
+grpo-malba-v6:
+	uv run --no-sync -m scripts.train_grpo \
+		--sft-model $(if $(SFT_V4),$(SFT_V4),models/sft/formalizer_v4/final_model.pt) \
+		--corpus-path data/posttraining/malba_v6 \
+		--final-model-path models/grpo/formalizer_v6/final_model.pt \
+		--experiment-name Formalizer_GRPO_v6 \
+		--max-iters $(if $(ITERS),$(ITERS),5000)
+
+# One-shot Malba-v6 pipeline: build dataset -> fresh SFT (v4) -> GRPO (v6)
+train-malba-v6: prepare-malba-v6 sft-malba-v6 grpo-malba-v6
+
 # --- Benchmark ---
 # CHECKPOINT is required — any SFT or GRPO checkpoint .pt path. LIMIT and SAMPLES are optional.
 run-benchmark:
