@@ -64,11 +64,11 @@ class SFTFormalizerDataset(Dataset):
             _logger.debug(f)
         self.dataset = ds.dataset(file_list, format="parquet").to_table()
 
-        indices_path = Path(f"data/posttraining/metamath_sympy/sft/{split}_indices.npy")
+        indices_path = Path(corpus_path) / "sft" / f"{split}_indices.npy"
         if not indices_path.exists():
             raise FileNotFoundError(
                 f"{indices_path} not found — run `python -m src.preprocessing.split_dataset` "
-                "first to generate the coordinated SFT/GRPO/benchmark split."
+                "or `python -m src.preprocessing.prepare_malba_v6` first."
             )
         idx = np.load(indices_path)
         self.dataset = pc.take(self.dataset, idx)

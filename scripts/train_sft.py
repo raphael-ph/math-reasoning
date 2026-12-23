@@ -49,32 +49,17 @@ config = BaseTrainerConfig(
     final_model_path=FINAL_MODEL_PATH,
 )
 
-train_ds = SFTFormalizerDataset(
-    corpus_path=CORPUS_PATH,
-    tokenizer=tokenizer,
-    context_size=CONTEXT_SIZE,
-    split="train",
-)
-
-val_ds = SFTFormalizerDataset(
-    corpus_path=CORPUS_PATH,
-    tokenizer=tokenizer,
-    context_size=CONTEXT_SIZE,
-    split="val",
-)
-
-
-def load_base_model(checkpoint_path: Path) -> Transformer:
+def load_base_model(checkpoint_path: Path, cfg: BaseTrainerConfig) -> Transformer:
     """Builds a fresh Transformer and loads pretrained weights to fine-tune from."""
     model = Transformer(
-        vocab_size=config.vocab_size,
-        emb_dim=config.n_embeddings,
-        context_size=config.context_size,
-        n_heads=config.n_heads,
-        n_layers=config.n_layer,
+        vocab_size=cfg.vocab_size,
+        emb_dim=cfg.n_embeddings,
+        context_size=cfg.context_size,
+        n_heads=cfg.n_heads,
+        n_layers=cfg.n_layer,
     )
 
-    state = torch.load(checkpoint_path, map_location=config.device, weights_only=False)
+    state = torch.load(checkpoint_path, map_location=cfg.device, weights_only=False)
     state_dict = state["model_state_dict"] if isinstance(state, dict) and "model_state_dict" in state else state
     model.load_state_dict(state_dict)
 
@@ -89,11 +74,36 @@ if __name__ == "__main__":
         default=DEFAULT_BASE_MODEL_PATH,
         help="Path to the pretrained checkpoint to fine-tune (defaults to the best pretrained formalizer checkpoint)",
     )
+    parser.add_argument("--corpus-path", type=str, default=CORPUS_PATH)
+    parser.add_argument("--final-model-path", type=str, default=FINAL_MODEL_PATH)
+    parser.add_argument("--max-iters", type=int, default=config.max_iters)
+    parser.add_argument("--lr", type=float, default=config.learning_rate)
     args = parser.parse_args()
 
+    run_config = config.model_copy(
+        update={
+            "final_model_path": args.final_model_path,
+            "max_iters": args.max_iters,
+            "learning_rate": args.lr,
+        }
+    )
+
+    train_ds = SFTFormalizerDataset(
+        corpus_path=Path(args.corpus_path),
+        tokenizer=tokenizer,
+        context_size=CONTEXT_SIZE,
+        split="train",
+    )
+    val_ds = SFTFormalizerDataset(
+        corpus_path=Path(args.corpus_path),
+        tokenizer=tokenizer,
+        context_size=CONTEXT_SIZE,
+        split="val",
+    )
+
     base_model_path = Path(args.base_model)
-    logger.info(f"Loading base model from {base_model_path}")
-    model = load_base_model(base_model_path)
+    logger.info(f"Loading base model from {base_model_path} (corpus={args.corpus_path}, max_iters={run_config.max_iters})")
+    model = load_base_model(base_model_path, run_config)
 
     total = sum(p.numel() for p in model.parameters())
     logger.info(f"Total parameters: {total/1e6:.1f}M")
@@ -102,7 +112,7 @@ if __name__ == "__main__":
         model=model,
         train_dataset=train_ds,
         val_dataset=val_ds,
-        config=config,
+        config=run_config,
     )
 
     trainer.train()
