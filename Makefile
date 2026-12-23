@@ -59,6 +59,8 @@ sft-malba-v6:
 		--base-model $(BASE_MODEL) \
 		--corpus-path data/posttraining/malba_v6 \
 		--final-model-path models/sft/formalizer_v4/final_model.pt \
+		--experiment-name Formalizer_Finetuning_v4 \
+		--checkpoint-interval 2500 \
 		--max-iters $(if $(ITERS),$(ITERS),20000)
 
 grpo-malba-v6:

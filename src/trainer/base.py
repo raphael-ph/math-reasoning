@@ -37,8 +37,9 @@ class BaseTrainerConfig(BaseModel):
     # hardware
     device: str = Field("cuda" if torch.cuda.is_available() else "cpu", description="Device to train on")
 
-    # paths
+    # paths & tracking
     final_model_path: str = Field(..., description="Path for final trained model")
+    experiment_name: str = Field("Formalizer_Finetuning_v3", description="MLflow experiment name")
 
 class BaseTrainer(BaseModel):
     """Base Trainer class, implements the abstract methods for the trainers"""

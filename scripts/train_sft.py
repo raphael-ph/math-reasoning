@@ -78,6 +78,8 @@ if __name__ == "__main__":
     parser.add_argument("--final-model-path", type=str, default=FINAL_MODEL_PATH)
     parser.add_argument("--max-iters", type=int, default=config.max_iters)
     parser.add_argument("--lr", type=float, default=config.learning_rate)
+    parser.add_argument("--checkpoint-interval", type=int, default=config.checkpoint_interval)
+    parser.add_argument("--experiment-name", type=str, default="Formalizer_Finetuning_v3")
     args = parser.parse_args()
 
     run_config = config.model_copy(
@@ -85,6 +87,8 @@ if __name__ == "__main__":
             "final_model_path": args.final_model_path,
             "max_iters": args.max_iters,
             "learning_rate": args.lr,
+            "checkpoint_interval": args.checkpoint_interval,
+            "experiment_name": args.experiment_name,
         }
     )
 
