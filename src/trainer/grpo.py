@@ -83,7 +83,8 @@ class GRPOPromptDataset(Dataset):
         super().__init__()
         self.prompt_column = prompt_column
 
-        file_list = glob.glob(f"{corpus_path}/*.parquet", recursive=True)
+        # sorted so multi-shard row indices match writer order across filesystems
+        file_list = sorted(glob.glob(f"{corpus_path}/*.parquet", recursive=True))
         _logger.debug("Parquet file list: ")
         for f in file_list:
             _logger.debug(f)

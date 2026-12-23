@@ -57,8 +57,8 @@ class SFTFormalizerDataset(Dataset):
         # configuring the tokenizer truncation strategy
         self.tokenizer.enable_truncation(max_length=self.context_size + 1, direction="left")
 
-        # loading dataset
-        file_list = glob.glob(f"{corpus_path}/*.parquet", recursive=True)
+        # loading dataset (sorted so multi-shard row indices match writer order across filesystems)
+        file_list = sorted(glob.glob(f"{corpus_path}/*.parquet", recursive=True))
         _logger.debug("Parquet file list: ")
         for f in file_list:
             _logger.debug(f)
@@ -72,6 +72,13 @@ class SFTFormalizerDataset(Dataset):
             )
         idx = np.load(indices_path)
         self.dataset = pc.take(self.dataset, idx)
+
+        empty_outputs = sum(1 for o in self.dataset["output"].to_pylist() if not (o and str(o).strip()))
+        if empty_outputs > 0:
+            raise ValueError(
+                f"SFTFormalizerDataset ({split}) loaded {empty_outputs}/{len(self.dataset)} rows with empty `output` — "
+                "check parquet shard ordering or split indices."
+            )
 
     def __len__(self):
         return len(self.dataset)

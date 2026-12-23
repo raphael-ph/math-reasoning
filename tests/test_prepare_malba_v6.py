@@ -100,6 +100,7 @@ class TestPrepareMalbaV6(unittest.TestCase):
                 grpo_val_idx=np.array([3], dtype=np.int64),
                 output_dir=out_dir,
                 manifest={"ok": True},
+                shard_size=1,  # force 4 separate shards to verify sorted shard loading
             )
             sft_ds = SFTFormalizerDataset(out_dir, tokenizer=tokenizer, context_size=128, split="train")
             self.assertEqual(len(sft_ds), 1)
