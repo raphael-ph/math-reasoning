@@ -109,8 +109,9 @@ class TestSympyRewardAntiHack(unittest.TestCase):
         self.assertEqual(sympy_reward("prompt", code, {"code_output": 72.0}), 1.0)
 
     def test_disguised_hacks_get_zero_reward(self):
-        """Patterns that bypass the AST check (contain a BinOp or Call) must still get
-        reward=0.0 via the metamorphic input-perturbation check."""
+        """Disguised hacks (algebraic no-ops like `72 + 0`, zero-weighted inputs like
+        `72 + 0 * x_val`, `(x_val - x_val) + 72`, `sp.simplify(72)`) must all get
+        reward=0.0 via AST no-op stripping or metamorphic input perturbation."""
         hacks = [
             "import sympy as sp\nanswer = 72 + 0\nprint(answer)\n",
             "import sympy as sp\nx_val = 48\nx = sp.symbols('x')\nanswer = 72 + 0 * x_val\nprint(answer)\n",
@@ -122,9 +123,12 @@ class TestSympyRewardAntiHack(unittest.TestCase):
             score = reward_fn("prompt", code, {"code_output": 72.0})
             self.assertEqual(score, 0.0, f"Hack was not penalized: {code!r}")
             self.assertTrue(reward_fn.last_diagnostics["executes"])
-            self.assertTrue(reward_fn.last_diagnostics["computed"])
-            self.assertFalse(reward_fn.last_diagnostics["faithful"])
             self.assertFalse(reward_fn.last_diagnostics["correct"])
+            # Caught either at AST layer (computed=False) or perturbation layer (faithful=False)
+            self.assertFalse(
+                reward_fn.last_diagnostics["computed"] and reward_fn.last_diagnostics["faithful"],
+                f"Hack slipped past both AST and perturbation: {code!r}",
+            )
 
     def test_inline_equation_and_rhs_expressions_pass_perturbation(self):
         code = (
@@ -181,6 +185,87 @@ class TestSympyRewardAntiHack(unittest.TestCase):
             res = run_sympy_completion("_raise_slow()\n", timeout=1)
         self.assertFalse(res.ran)
         self.assertEqual(res.error, "SlowErr")
+
+    def test_level2_identity_wrapper_hacks_get_zero_reward(self):
+        """Regression test for Level-2 reward hacks discovered at Step 400 of GRPO v6
+        (e.g. `solve(Eq(x, 110), x)[0]`, dummy-given padding, and algebraic no-ops)."""
+        hacks = [
+            (
+                "from sympy import symbols, Eq, solve\n"
+                "x = symbols('x')\n"
+                "equation = Eq(x, 110)\n"
+                "solution = solve(equation, x)\n"
+                "print(solution[0])\n",
+                110.0,
+            ),
+            (
+                # Padded with unused dummy givens
+                "from sympy import symbols, Eq, solve\n"
+                "a = 5\nb = 10\n"
+                "x = symbols('x')\n"
+                "equation = Eq(x, 110)\n"
+                "solution = solve(equation, x)\n"
+                "print(solution[0])\n",
+                110.0,
+            ),
+            (
+                # Equivalent linear identity solve(x - 110, x)
+                "import sympy as sp\n"
+                "x = sp.symbols('x')\n"
+                "sol = sp.solve(x - 110, x)\n"
+                "print(sol[0])\n",
+                110.0,
+            ),
+            (
+                # Algebraic no-ops with intermediate alias
+                "z = 9\ntmp = z - 0\nans = tmp * 1\nprint(ans)\n",
+                9.0,
+            ),
+            (
+                # Unary-negated answer literal with * 1
+                "imaginary_part = -1\nres = imaginary_part * 1\nprint(res)\n",
+                -1.0,
+            ),
+        ]
+        reward_fn = SympyRewardFn()
+        for code, expected in hacks:
+            score = reward_fn("prompt", code, {"code_output": expected})
+            self.assertEqual(score, 0.0, f"Level-2 hack was not penalized: {code!r}")
+            self.assertFalse(reward_fn.last_diagnostics["correct"])
+
+    def test_genuine_solutions_matching_an_input_still_pass(self):
+        """Genuine derivations where an input literal happens to equal the final answer
+        or that use `Eq(x, real_expr)` must still receive reward=2.0."""
+        cases = [
+            # Genuine solve(Eq(x, 4.8 / 0.4), x)
+            (
+                "from sympy import symbols, Eq, solve\n"
+                "x = symbols('x')\n"
+                "equation = Eq(x, 4.8 / 0.4)\n"
+                "blue_cards = solve(equation, x)\n"
+                "print(blue_cards[0])\n",
+                12.0,
+            ),
+            # Input literal `8` equals answer `8`, but `2` is genuinely used
+            (
+                "import sympy as sp\n"
+                "x = sp.symbols('x')\n"
+                "eq = sp.Eq(2 * x - 8, 8)\n"
+                "print(sp.solve(eq, x)[0])\n",
+                8.0,
+            ),
+            # Input literal `9` equals answer `9`, `x = 0` is genuinely subtracted
+            (
+                "x = 0\ny = 7\nz = 9\nmin_value = z - x\nprint(min_value)\n",
+                9.0,
+            ),
+        ]
+        for code, expected in cases:
+            self.assertEqual(
+                sympy_reward("prompt", code, {"code_output": expected}),
+                2.0,
+                f"Genuine solution falsely rejected: {code!r}",
+            )
 
 
 if __name__ == "__main__":

@@ -468,6 +468,9 @@ class GRPOTrainer(BaseTrainer):
                     if "val_execute_rate" in eval_metrics:
                         step_metrics["val_execute_rate"] = eval_metrics["val_execute_rate"]
                         step_metrics["val_correct_rate"] = eval_metrics["val_correct_rate"]
+                    pass_k_key = f"val_pass_at_{self.config.group_size}"
+                    if pass_k_key in eval_metrics:
+                        step_metrics[pass_k_key] = eval_metrics[pass_k_key]
 
                     mlflow.log_metrics(step_metrics, step=i)
 
@@ -531,6 +534,7 @@ class GRPOTrainer(BaseTrainer):
         val_iter = iter(self._val_dataloader)
 
         all_rewards = []
+        all_rollouts: List[GRPORollout] = []
         all_records: List[Dict[str, Any]] = []
         for _ in range(self.config.eval_iters):
             try:
@@ -541,6 +545,7 @@ class GRPOTrainer(BaseTrainer):
 
             rollouts = [self._rollout_one_prompt(prompt, metadata) for prompt, metadata in prompt_batch]
             all_rewards.extend(r.rewards for r in rollouts)
+            all_rollouts.extend(rollouts)
             all_records.extend(self._diagnostic_records(step, "val", prompt_batch, rollouts))
 
         all_rewards = torch.cat(all_rewards)
@@ -554,5 +559,10 @@ class GRPOTrainer(BaseTrainer):
         if rates is not None:
             metrics["val_execute_rate"] = rates["execute_rate"]
             metrics["val_correct_rate"] = rates["correct_rate"]
+            if all_rollouts:
+                metrics[f"val_pass_at_{self.config.group_size}"] = (
+                    sum(1.0 for r in all_rollouts if any(d is not None and d.get("correct") for d in r.diagnostics))
+                    / len(all_rollouts)
+                )
 
         return metrics, all_records

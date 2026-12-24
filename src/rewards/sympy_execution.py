@@ -186,9 +186,44 @@ def _collect_assignments(tree: ast.Module) -> Dict[str, ast.AST]:
     return assigns
 
 
+def _const_number(node: ast.AST) -> Optional[float]:
+    """Extracts a float value from a numeric constant or unary-negated numeric constant."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = float(node.operand.value)
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _is_zero_const(node: ast.AST) -> bool:
+    v = _const_number(node)
+    return v is not None and v == 0.0
+
+
+def _is_one_const(node: ast.AST) -> bool:
+    v = _const_number(node)
+    return v is not None and v == 1.0
+
+
+def _is_symbol_var(node: ast.AST, assigns: Dict[str, ast.AST]) -> bool:
+    """True when `node` is a bare Name bound to `Symbol(...)` / `symbols(...)`."""
+    if not isinstance(node, ast.Name) or node.id not in assigns:
+        return False
+    rhs = assigns[node.id]
+    return isinstance(rhs, ast.Call) and _call_name(rhs) in ("Symbol", "symbols")
+
+
 def _traces_to_operation(node: ast.AST, assigns: Dict[str, ast.AST], visited: set[str]) -> bool:
     """Returns True iff `node` is produced by at least one real computation/operation,
-    rather than a numeric literal or a chain of plain variable aliases to a literal."""
+    rather than a numeric literal, an alias chain, an algebraic no-op (`x + 0`, `x * 1`),
+    or a trivial identity solve (`solve(Eq(x, 110), x)`)."""
     if isinstance(node, ast.Constant):
         return False
     if isinstance(node, ast.UnaryOp):
@@ -206,8 +241,44 @@ def _traces_to_operation(node: ast.AST, assigns: Dict[str, ast.AST], visited: se
         name = _call_name(node)
         if name in _WRAPPER_CALL_NAMES:
             return any(_traces_to_operation(arg, assigns, set(visited)) for arg in node.args)
+        if name == "Eq" and len(node.args) == 2:
+            lhs, rhs = node.args
+            if _is_symbol_var(lhs, assigns):
+                return _traces_to_operation(rhs, assigns, set(visited))
+            if _is_symbol_var(rhs, assigns):
+                return _traces_to_operation(lhs, assigns, set(visited))
+            return True
+        if name == "solve" and node.args:
+            eq_arg = node.args[0]
+            if isinstance(eq_arg, ast.Name) and eq_arg.id in assigns:
+                eq_arg = assigns[eq_arg.id]
+            if isinstance(eq_arg, ast.Call) and _call_name(eq_arg) == "Eq" and len(eq_arg.args) == 2:
+                return _traces_to_operation(eq_arg, assigns, set(visited))
+            if isinstance(eq_arg, ast.BinOp) and isinstance(eq_arg.op, (ast.Add, ast.Sub)):
+                if _is_symbol_var(eq_arg.left, assigns):
+                    return _traces_to_operation(eq_arg.right, assigns, set(visited))
+                if _is_symbol_var(eq_arg.right, assigns):
+                    return _traces_to_operation(eq_arg.left, assigns, set(visited))
+            return True
         return True
-    if isinstance(node, (ast.BinOp, ast.BoolOp, ast.Compare, ast.IfExp, ast.ListComp, ast.GeneratorExp)):
+    if isinstance(node, ast.BinOp):
+        # Strip algebraic no-ops (`x + 0`, `x - 0`, `x * 1`, `x / 1`, `x ** 1`)
+        if isinstance(node.op, ast.Add):
+            if _is_zero_const(node.left):
+                return _traces_to_operation(node.right, assigns, set(visited))
+            if _is_zero_const(node.right):
+                return _traces_to_operation(node.left, assigns, set(visited))
+        elif isinstance(node.op, ast.Sub) and _is_zero_const(node.right):
+            return _traces_to_operation(node.left, assigns, set(visited))
+        elif isinstance(node.op, ast.Mult):
+            if _is_one_const(node.left):
+                return _traces_to_operation(node.right, assigns, set(visited))
+            if _is_one_const(node.right):
+                return _traces_to_operation(node.left, assigns, set(visited))
+        elif isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Pow)) and _is_one_const(node.right):
+            return _traces_to_operation(node.left, assigns, set(visited))
+        return True
+    if isinstance(node, (ast.BoolOp, ast.Compare, ast.IfExp, ast.ListComp, ast.GeneratorExp)):
         return True
     return False
 
@@ -245,10 +316,24 @@ _PERTURB_DELTAS = (1, 3, 7, 13, 19, 29, 37, 47, 59, 71)
 
 
 class _NumericPerturber(ast.NodeTransformer):
-    """Shifts numeric literals in non-exponent, non-subscript-index AST positions."""
+    """Shifts numeric literals in non-exponent, non-subscript-index AST positions.
 
-    def __init__(self):
+    When `skip_value` is provided (set to the original predicted output), any numeric
+    literal already equal to `skip_value` (including unary-negated literals like `-110`)
+    is left untouched. That forces the *other* inputs in the program to causally produce
+    the output, defeating identity-wrapper hacks such as `solve(Eq(x, 110), x)[0]` even
+    when padded with dummy unused givens.
+    """
+
+    def __init__(self, skip_value: Optional[float] = None):
         self.count = 0
+        self.skip_value = skip_value
+
+    def _matches_skip(self, val: float) -> bool:
+        return (
+            self.skip_value is not None
+            and math.isclose(val, self.skip_value, rel_tol=REL_TOL, abs_tol=ABS_TOL)
+        )
 
     def visit_BinOp(self, node: ast.BinOp):
         node.left = self.visit(node.left)
@@ -262,8 +347,24 @@ class _NumericPerturber(ast.NodeTransformer):
         node.value = self.visit(node.value)
         return node
 
+    def visit_UnaryOp(self, node: ast.UnaryOp):
+        val = _const_number(node)
+        if val is not None:
+            if self._matches_skip(val):
+                return node
+            delta = _PERTURB_DELTAS[self.count % len(_PERTURB_DELTAS)]
+            self.count += 1
+            return ast.BinOp(
+                left=node,
+                op=ast.Add(),
+                right=ast.Constant(value=delta),
+            )
+        return self.generic_visit(node)
+
     def visit_Constant(self, node: ast.Constant):
         if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            if self._matches_skip(float(node.value)):
+                return node
             delta = _PERTURB_DELTAS[self.count % len(_PERTURB_DELTAS)]
             self.count += 1
             return ast.BinOp(
@@ -314,7 +415,7 @@ def is_input_dependent(code: str, orig_predicted: float) -> bool:
                 printed_assign_idx = idx
 
     perturbed_tree = copy.deepcopy(tree)
-    perturber = _NumericPerturber()
+    perturber = _NumericPerturber(skip_value=orig_predicted)
     for idx, stmt in enumerate(perturbed_tree.body):
         if idx == print_stmt_idx or idx == printed_assign_idx:
             continue
