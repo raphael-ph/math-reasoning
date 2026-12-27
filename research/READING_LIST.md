@@ -16,6 +16,14 @@ Curated, annotated bibliography of papers referenced and recommended throughout 
   - Shows RL primarily sharpens `pass@1` toward the SFT/base model's `pass@k` boundary — directly explains why `malba-instruct-v4`'s `+12.8 pt` jump in `math_pass_at_8` (`59.0% → 71.8%`) unlocked `malba-RL-v6`'s `83.3% Pass@1` / `90.0% pass@8`.
 - **Approximating KL Divergence** — John Schulman (2020), [blog](http://joschu.net/blog/kl-approx.html)
   - Derivation of the non-negative, low-variance `k3` KL estimator ($e^{\Delta} - \Delta - 1$) used in `src/trainer/grpo_math.py`.
+- **DAPO: An Open-Source LLM Reinforcement Learning System at Scale** — Yu et al. (2025), [`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)
+  - Analyzes zero-variance prompt saturation in GRPO (why hard/medium prompts with `0 < pass@k < 1` drive RL learning far better than saturated easy prompts; introduces Dynamic Sampling).
+- **LIMO: Less is More for Reasoning** — Ye et al. (2025), [`arXiv:2502.03387`](https://arxiv.org/abs/2502.03387)
+  - Shows training on hard, multi-step competition math transfers strongly downward to easier benchmarks like GSM8K (paralleling `malba-RL-v6`'s `+16.5 pt` GSM8K lift).
+- **s1: Simple Test-Time Scaling** — Muennighoff et al. (2025), [`arXiv:2501.19393`](https://arxiv.org/abs/2501.19393)
+  - Curated difficult + diverse math problems outperform much larger easy-heavy datasets across all difficulty tiers.
+- **Dataset Cartography: Mapping and Diagnosing Datasets with Training Dynamics** — Swayamdipta et al. (EMNLP 2020), [`arXiv:2009.10795`](https://arxiv.org/abs/2009.10795)
+  - Shows "hard-to-learn / ambiguous" boundary examples drive OOD & in-distribution generalization far more than redundant easy examples.
 
 ---
 

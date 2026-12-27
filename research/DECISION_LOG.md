@@ -1208,23 +1208,31 @@ Restarted fresh from `models/sft/formalizer_v4/final_model.pt` on `853b431` (`39
   - `val_pass@8`: `42.5%` → **`70.0%`** peak (`28/40` at Step 4,500; `67.5%` at Step 2,800 & 4,800)
   - **Anti-hacking audit at Steps 1,500 & 3,600:** **`0` hacks** (`191/191` faithful at Step 3,600); emergent SymPy primitives including `sp.minimum(x**2 + 2*x - 4, x)` and `sp.gcd(1419, 2193)`.
 
-### 4. Formalization Arena Results: `malba-RL-v6` (178M) vs. `malba-RL-v5` & `Qwen2.5-Math-1.5B`
+### 4. Final Formalization Arena Results: `malba-RL-v6` (178M) vs. Full 2,000-Row Arena & `pass@8` Ladder
 
-**Greedy `Pass@1` (`n=500`, `STRIP_ANSWER=1` — exact MCTS deployment condition):**
+**Full 2,000-Row Greedy `Pass@1` Leaderboard (`malba-RL-v6` evaluated under `STRIP_ANSWER=1`):**
 
-| Model | Params | Exec | Overall `Pass@1` | GSM8K `Pass@1` | MATH `Pass@1` | MATH Exec | Faithful |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `malba-RL-v5` | 178M | 96.6% | 66.6% | 69.5% | 52.4% | 94.1% | 98.5% |
-| *`qwen25_math_1.5b` (ref, unstripped)* | *1.54B (8.7×)* | *93.8%* | *77.6%* | *80.3%* | *65.8%* | *90.8%* | *97.6%* |
-| **`malba-RL-v6`** | **178M** | **99.2%** | **81.8% (`+15.2`)** | **83.2% (`+13.7`)** | **75.0% (`+22.6`)** | **98.8%** | **98.8%** |
+| Model | Params | Exec | **Pass@1** | **GSM8K** | **MATH** | TTFT | Tok/s | DecT/s | **GFLOPs** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qwen25_coder_7b` *(43×)* | 7.62B | 97.5% | 92.3% | 95.1% | 80.1% | 96.3ms | 45.7 | 47.9 | 1169.8 |
+| **`malba-RL-v6` (`STRIP_ANSWER=1`)** | **178M** | **99.4%** | **83.3% (`+17.2`)** | **85.9% (`+16.5`)** | **72.0% (`+20.2`)** | **4.5ms** | **282.7** | **283.7** | **27.8** |
+| `qwen25_math_1.5b` *(8.7×)* | 1.54B | 93.8% | 77.6% | 80.3% | 65.8% | 25.1ms | 101.6 | 103.8 | 227.4 |
+| `malba-RL-v5` | 178M | 96.6% | 66.1% | 69.4% | 51.8% | 4.6ms | 284.3 | 284.7 | 81.7 |
+| `qwen25_coder_0.5b` | 494M | 94.4% | 53.6% | 53.5% | 53.9% | 10.2ms | 122.4 | 122.8 | 72.3 |
+| `malba-instruct-v3` | 178M | 89.2% | 50.6% | 53.0% | 40.2% | 4.5ms | 286.1 | 286.4 | 98.2 |
+| `gemma_3_1b` | 1.00B | 73.3% | 20.6% | 22.8% | 11.1% | 23.1ms | 60.4 | 60.7 | 170.9 |
+| `gemma_3_270m` | 268M | 87.3% | 2.1% | 2.0% | 2.4% | 12.9ms | 83.0 | 83.1 | 43.9 |
+| `malba-RL-v4` *(hack ablation)* | 178M | 96.9% | 1.0% | 1.2% | 0.0% | 4.5ms | 284.4 | 284.8 | 81.8 |
 
-**Sampled `pass@8` (`n=250`, `SAMPLES=8`, `T=0.8`, unstripped):**
+**Stage 1 Malba `pass@8` Ladder (`n=250`, `SAMPLES=8`, `T=0.8`, `STRIP_ANSWER=1`):**
 
-| Model | `MATH Pass@1` | **`MATH pass@8`** | `GSM8K Pass@1` | `GSM8K pass@8` | Overall `pass@8` |
-|---|---:|---:|---:|---:|---:|
-| `malba-RL-v5` | 40.7% | 66.7% | 71.5% | 88.2% | 84.8% |
-| **`malba-RL-v6`** | **72.8% (`+32.1`)** | **84.6% (`+17.9`)** | **74.1%** | 84.4% | 84.4% |
+| Model | Exec | `Pass@1` (T=0.8) | **`pass@8`** | GSM8K `pass@8` | **MATH `pass@8`** | GFLOPs |
+|---|---:|---:|---:|---:|---:|---:|
+| `malba-instruct-v3` | 87.5% | 51.2% | 75.2% | 78.2% | 59.0% | 100.6 |
+| `malba-instruct-v4` | 87.2% | 43.1% | 75.6% | 76.3% | 71.8% | 103.4 |
+| `malba-RL-v5` | 96.8% | 67.3% | 85.2% | 87.2% | 74.4% | 84.0 |
+| **`malba-RL-v6`** | **98.5%** | **80.2%** | **90.0%** | **91.0%** | **84.6%** | **31.0** |
 
-*(Note: `malba-RL-v6` was trained 100% answer-stripped; re-running `pass@8` with `STRIP_ANSWER=1` and the full 2,000-row arena is queued next.)*
+**Key Stage 1 takeaway (Hard-to-Easy Downward Transfer):** Training on hard competition math (`NuminaMath-TIR` + `NuminaMath-CoT` + 15k MetaMath replay) prevented GRPO zero-variance saturation and lifted *both* hard MATH (`+20.2 pts` Pass@1, `+10.2 pts` pass@8) and easy GSM8K (`+16.5 pts` Pass@1), enabling 178M `malba-RL-v6` to outperform 8.7× larger `Qwen2.5-Math-1.5B` across every metric at `8.2×` fewer FLOPs (`27.8` vs `227.4`) and `99.4%` execution.
 
-**Next milestone:** Run the full `2,000`-row `STRIP_ANSWER=1` Formalization Arena + `STRIP_ANSWER=1` `pass@8` for the dissertation table, then return to **Stage 2 (`Gemma-3-1B-Malba`)** upgrading the MCTS verifier to **`malba-RL-v6` at `pass@8` (`--malba-samples 8`)** and English-CoT prompting for Brazilian exams.
+**Next phase (Stage 2 Reloaded — `Gemma-3-1B-Malba` v9):** Freeze `malba-RL-v6` (`90.0% pass@8` / `84.6% MATH pass@8`), upgrade Stage 2 MCTS verification to **`malba-RL-v6` with true `pass@8` (`--malba-samples 8`)**, add English-CoT prompting for Brazilian exams (MGSM protocol), log `val_cot_accuracy` live during training, and run a larger, well-fed Full-Path Tree-GRPO run on `Gemma-3-1B`.
