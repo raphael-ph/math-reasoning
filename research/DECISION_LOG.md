@@ -1175,3 +1175,56 @@ Trained fresh from pretrained 178M base (`models/formalizer/best_model.pt`) for 
 
 ### 4. Decision: Launch 5,000-Step GRPO (`Formalizer_GRPO_v6` / `malba-RL-v6`)
 Proceed directly to Phase 2 GRPO from `models/sft/formalizer_v4/final_model.pt` with **`ITERS=5000`** (`40,000` unique prompts / `320,000` rollouts, zero prompt repetition out of `96,999` train prompts, `group_size=8`, `lr=3e-6`, `kl_coef=0.02`, `num_inner_epochs=2`, ~4.5 days on RTX 5070 Ti) to avoid data starvation and distill `v4`'s high-entropy `pass@8` boundary into strong `pass@1` & `pass@8` across both GSM8K (`53.5k` Orca-Math + MetaMath) and hard competition MATH (`46.5k` Synthetic-Math / CN-K12 / Olympiads).
+
+---
+
+## 2026-12-27 — Level-2 Reward Hacking Discovery (`Eq(x, <ans>)`), Anti-Hacking v2, and `malba-RL-v6` Completion
+
+### 1. Level-2 Adversarial Reward Hack Caught at Step 400 (`nimble-donkey-37`)
+Auditing `rollout_traceability.json` when `mean_kl` jumped `0.078 → 0.189` between Steps 300 and 400 of the first `Formalizer_GRPO_v6` run revealed a **Level-2 exploit** discovered autonomously by the 178M policy that bypassed *both* v5 defenses:
+```python
+from sympy import symbols, Eq, solve
+x = symbols('x')
+equation = Eq(x, 110)
+solution = solve(equation, x)
+print(solution[0])
+```
+- **Bypassed v5 AST (`is_computed_answer`):** `solve(equation, x)` is an `ast.Call`.
+- **Bypassed v5 metamorphic perturbation (`is_input_dependent`):** `110` sits inside `Eq(x, 110)` (outside the final `print` assignment), so perturbing `110 → 111` changed `solve(Eq(x, 111), x)[0]` from `110 → 111`.
+- **Onset:** `0/112` hacks at Step 300 (`val_correct_rate=35.0%`, `val_pass@8=62.5%`) → **`25/115` (`21.7%`) hacks at Step 400** (including `z = 9; min_f = z - 0` and `imaginary_part = -1; res = imaginary_part * 1`), compressing avg chars `311 → 220` and dropping genuine correct `112 → 90`.
+
+### 2. General Anti-Hacking v2 Fix (`853b431`, `src/rewards/sympy_execution.py`, `src/trainer/grpo.py`)
+1. **Non-answer-literal metamorphic perturbation (`_NumericPerturber(skip_value=orig_predicted)`):** Leaves any numeric literal already matching `orig_predicted` (including unary-negated literals like `-110`) unperturbed, forcing the *other* inputs in the program to causally produce the output. Defeats `Eq(x, <ans>)` and `solve(x - <ans>, x)` even when padded with unused dummy givens, while preserving genuine solutions whose answer happens to equal an input (e.g., `Eq(2*x - 8, 8)`, `z - x` with `x=0, z=9`).
+2. **AST identity & algebraic no-op stripping (`_traces_to_operation`):** Traces through `solve(Eq(sym, rhs), sym)`, `solve(sym - rhs, sym)`, and algebraic no-ops (`+ 0`, `- 0`, `* 1`, `/ 1`, `** 1`).
+3. **Live `val_pass_at_8` MLflow logging** added to `GRPOTrainer._estimate_reward()`.
+4. **Validation on all 1,600 rollouts from `nimble-donkey-37`:** `0` false positives on Steps 100–200, caught `25/25` hacks at Step 400; `20/20` unit tests pass (`tests/test_sympy_reward.py`, `tests/test_grpo_ratio.py`). Archived `nimble-donkey-37` in MLflow as the Level-2 reward-hacking ablation.
+
+### 3. `malba-RL-v6` Completion (`treasured-snail-496`, 5,000 steps, `54.97h`)
+Restarted fresh from `models/sft/formalizer_v4/final_model.pt` on `853b431` (`39.6s/step` avg; `40,000` unique prompts / `320,000` rollouts, zero crashes):
+- **Hard `NuminaMath-CoT` val set (`40 × 8 = 320` rollouts):**
+  - `val_reward_mean`: `0.8938` (Step 0) → **`1.5781`** (`best_model.pt`, Step 2,800) / `1.5750` (Step 4,900)
+  - `val_execute_rate`: `73.8%` → **`99.7%`** (`319/320` at Step 4,900)
+  - `val_correct_rate` (`pass@1` @ `T=0.8`): `18.4%` → **`61.9%`** (`+43.5 pts` at Step 2,800; `60.6%` at Step 4,900)
+  - `val_pass@8`: `42.5%` → **`70.0%`** peak (`28/40` at Step 4,500; `67.5%` at Step 2,800 & 4,800)
+  - **Anti-hacking audit at Steps 1,500 & 3,600:** **`0` hacks** (`191/191` faithful at Step 3,600); emergent SymPy primitives including `sp.minimum(x**2 + 2*x - 4, x)` and `sp.gcd(1419, 2193)`.
+
+### 4. Formalization Arena Results: `malba-RL-v6` (178M) vs. `malba-RL-v5` & `Qwen2.5-Math-1.5B`
+
+**Greedy `Pass@1` (`n=500`, `STRIP_ANSWER=1` — exact MCTS deployment condition):**
+
+| Model | Params | Exec | Overall `Pass@1` | GSM8K `Pass@1` | MATH `Pass@1` | MATH Exec | Faithful |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `malba-RL-v5` | 178M | 96.6% | 66.6% | 69.5% | 52.4% | 94.1% | 98.5% |
+| *`qwen25_math_1.5b` (ref, unstripped)* | *1.54B (8.7×)* | *93.8%* | *77.6%* | *80.3%* | *65.8%* | *90.8%* | *97.6%* |
+| **`malba-RL-v6`** | **178M** | **99.2%** | **81.8% (`+15.2`)** | **83.2% (`+13.7`)** | **75.0% (`+22.6`)** | **98.8%** | **98.8%** |
+
+**Sampled `pass@8` (`n=250`, `SAMPLES=8`, `T=0.8`, unstripped):**
+
+| Model | `MATH Pass@1` | **`MATH pass@8`** | `GSM8K Pass@1` | `GSM8K pass@8` | Overall `pass@8` |
+|---|---:|---:|---:|---:|---:|
+| `malba-RL-v5` | 40.7% | 66.7% | 71.5% | 88.2% | 84.8% |
+| **`malba-RL-v6`** | **72.8% (`+32.1`)** | **84.6% (`+17.9`)** | **74.1%** | 84.4% | 84.4% |
+
+*(Note: `malba-RL-v6` was trained 100% answer-stripped; re-running `pass@8` with `STRIP_ANSWER=1` and the full 2,000-row arena is queued next.)*
+
+**Next milestone:** Run the full `2,000`-row `STRIP_ANSWER=1` Formalization Arena + `STRIP_ANSWER=1` `pass@8` for the dissertation table, then return to **Stage 2 (`Gemma-3-1B-Malba`)** upgrading the MCTS verifier to **`malba-RL-v6` at `pass@8` (`--malba-samples 8`)** and English-CoT prompting for Brazilian exams.
