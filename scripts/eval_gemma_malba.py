@@ -149,7 +149,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-candidates", type=int, default=4)
     parser.add_argument("--max-depth", type=int, default=10)
-    parser.add_argument("--malba-samples", type=int, default=3)
+    parser.add_argument("--malba-samples", type=int, default=8)
 
     parser.add_argument("--experiment-name", type=str, default="Stage2_Benchmark_Arena")
     parser.add_argument("--no-mlflow", action="store_true")
@@ -429,7 +429,7 @@ def main() -> None:
     needs_malba = any(a in ("gemma_base_mcts", "gemma_rl_mcts") for a in args.arms)
     malba_verifier: Optional[MalbaVerifier] = None
     if needs_malba:
-        _logger.info(f"Loading frozen Malba-RL-v5 from {args.malba_checkpoint}...")
+        _logger.info(f"Loading frozen Malba from {args.malba_checkpoint} (k={args.malba_samples})...")
         malba_verifier = MalbaVerifier(
             checkpoint_path=args.malba_checkpoint,
             device=device,

@@ -84,6 +84,25 @@ class TestMalbaVerifier(unittest.TestCase):
         self.assertAlmostEqual(res_bad.reward, 0.0)
         self.assertFalse(res_bad.malba_agrees)
 
+    def test_training_mode_pass_at_8_accepts_any_faithful_match(self):
+        sol = "<step>Total = 6 + 18 + 2 = 26.</step>\n<answer>26</answer>"
+        # 1 faithful match + 7 wrong/hacked runs: training mode uses true pass@8 -> reward 1.0
+        samples = [_WRONG_SYMPY] * 6 + [_HACKED_SYMPY, _GOOD_SYMPY]
+        res_train = score_verification(sol, samples, expected_answer=26.0, partial_credit=0.0)
+        self.assertAlmostEqual(res_train.reward, 1.0)
+        self.assertTrue(res_train.malba_agrees)
+        self.assertAlmostEqual(res_train.malba_prediction, 26.0)
+
+        # Hardcoded-only samples still fail pass@8 (reward 0.0 when partial_credit=0.0)
+        res_hack = score_verification(sol, [_HACKED_SYMPY] * 8, expected_answer=26.0, partial_credit=0.0)
+        self.assertAlmostEqual(res_hack.reward, 0.0)
+        self.assertFalse(res_hack.malba_agrees)
+
+        # Blind test-time mode (expected_answer=None) still requires majority consensus
+        res_blind = score_verification(sol, samples, expected_answer=None)
+        self.assertAlmostEqual(res_blind.reward, 0.0)
+        self.assertFalse(res_blind.malba_agrees)
+
 
 if __name__ == "__main__":
     unittest.main()

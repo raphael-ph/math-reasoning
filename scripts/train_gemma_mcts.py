@@ -63,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-candidates", type=int, default=4)
     parser.add_argument("--max-depth", type=int, default=8)
-    parser.add_argument("--malba-samples", type=int, default=3)
+    parser.add_argument("--malba-samples", type=int, default=8)
     parser.add_argument(
         "--partial-credit",
         type=float,
@@ -102,7 +102,7 @@ def main() -> None:
         )
     if not args.malba_checkpoint.exists():
         raise FileNotFoundError(
-            f"Malba-RL-v5 checkpoint not found at {args.malba_checkpoint}."
+            f"Malba checkpoint not found at {args.malba_checkpoint}."
         )
 
     train_rows = load_parquet_rows(args.train_parquet)
@@ -126,8 +126,8 @@ def main() -> None:
     ref_backbone = AutoModelForCausalLM.from_pretrained(args.model_id, dtype=dtype).to(device)
     ref_backbone.eval()
 
-    # 3. Frozen fused Malba-RL-v5 + SymPy symbolic verifier
-    _logger.info(f"Loading Malba-RL-v5 verifier from {args.malba_checkpoint}")
+    # 3. Frozen fused Malba + SymPy symbolic verifier
+    _logger.info(f"Loading Malba verifier from {args.malba_checkpoint} (pass@{args.malba_samples})")
     verifier = MalbaVerifier(
         checkpoint_path=args.malba_checkpoint,
         device=device,

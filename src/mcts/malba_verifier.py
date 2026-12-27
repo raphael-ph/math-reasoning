@@ -39,7 +39,7 @@ from ..rewards.sympy_execution import (
     run_sympy_completion,
 )
 
-DEFAULT_MALBA_CHECKPOINT = Path("models/grpo/formalizer_v5/best_model.pt")
+DEFAULT_MALBA_CHECKPOINT = Path("models/grpo/formalizer_v6/best_model.pt")
 TOKENIZER_PATH = Path("data/vocab/tokenizer_vocab.json")
 VOCAB_METADATA_PATH = Path("data/corpus/metadata.json")
 EOS_TOKEN = "<|endoftext|>"
@@ -153,7 +153,11 @@ def score_verification(
 
     if expected_answer is not None:
         gemma_ok = _numbers_match(claimed, expected_answer)
-        malba_ok = malba_faithful and _numbers_match(malba_pred, expected_answer)
+        # True pass@k during training: if ANY faithful, answer-stripped SymPy formalization
+        # out of k samples computes `expected_answer`, the reasoning is symbolically verified.
+        matched_preds = [p for p in faithful_preds if _numbers_match(p, expected_answer)]
+        malba_ok = len(matched_preds) > 0
+        reported_pred = matched_preds[0] if malba_ok else malba_pred
         if gemma_ok and malba_ok:
             reward = 1.0
         elif gemma_ok:
@@ -163,7 +167,7 @@ def score_verification(
         return VerificationResult(
             reward=reward,
             claimed_answer=claimed,
-            malba_prediction=malba_pred,
+            malba_prediction=reported_pred,
             expected_answer=expected_answer,
             gemma_correct=gemma_ok,
             malba_faithful=malba_faithful,
@@ -193,7 +197,7 @@ class MalbaVerifier:
         checkpoint_path: Path = DEFAULT_MALBA_CHECKPOINT,
         device: str = "cuda",
         max_new_tokens: int = 768,
-        num_samples: int = 1,
+        num_samples: int = 8,
         partial_credit: float = 0.25,
         generate_fn: Optional[Callable[[str, int], List[str]]] = None,
     ):
