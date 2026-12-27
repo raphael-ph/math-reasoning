@@ -80,11 +80,18 @@ _COT_NUMERIC_SYSTEM = (
     "Solve the math problem step by step in clear natural language. "
     "Put your final numeric or symbolic answer inside <answer>...</answer> tags."
 )
-_COT_MC_SYSTEM = (
-    "Resolva a questão de matemática passo a passo com clareza. "
-    "Ao final, escreva apenas a letra da alternativa correta dentro das tags "
-    "<answer>LETRA</answer> (por exemplo, <answer>B</answer>)."
-)
+_MC_PROMPT_INSTRUCTIONS: Dict[str, str] = {
+    "en": (
+        "Solve this Portuguese math problem step by step in English. "
+        "Show all equations and intermediate calculations clearly in English, and at the end write ONLY "
+        "the letter of the correct choice inside <answer>LETTER</answer> tags (e.g., <answer>B</answer>)."
+    ),
+    "pt": (
+        "Resolva a questão de matemática passo a passo com clareza. "
+        "Ao final, escreva apenas a letra da alternativa correta dentro das tags "
+        "<answer>LETRA</answer> (por exemplo, <answer>B</answer>)."
+    ),
+}
 
 
 class BlindMCVerifier:
@@ -150,6 +157,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-candidates", type=int, default=4)
     parser.add_argument("--max-depth", type=int, default=10)
     parser.add_argument("--malba-samples", type=int, default=8)
+    parser.add_argument(
+        "--mc-prompt-lang",
+        type=str,
+        choices=["en", "pt"],
+        default="en",
+        help="Reasoning language for Portuguese MC exams (ENEM/FUVEST/UNICAMP): 'en' (MGSM English-CoT, default) or 'pt'.",
+    )
 
     parser.add_argument("--experiment-name", type=str, default="Stage2_Benchmark_Arena")
     parser.add_argument("--no-mlflow", action="store_true")
@@ -183,12 +197,13 @@ def run_hf_cot(
     device: str,
     max_new_tokens: int,
     use_gemma_step_prompt: bool = False,
+    mc_prompt_lang: str = "en",
 ) -> Tuple[str, int]:
     """Runs single-pass greedy CoT on a problem and returns `(response_text, n_gen_tokens)`."""
     if use_gemma_step_prompt and problem.answer_type != "mc":
         prompt = build_step_prompt(tokenizer, [problem.question])
     else:
-        sys_msg = _COT_MC_SYSTEM if problem.answer_type == "mc" else _COT_NUMERIC_SYSTEM
+        sys_msg = _MC_PROMPT_INSTRUCTIONS[mc_prompt_lang] if problem.answer_type == "mc" else _COT_NUMERIC_SYSTEM
         messages = [{"role": "user", "content": f"{sys_msg}\n\n{problem.question}"}]
         if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template:
             prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -221,14 +236,12 @@ def run_blind_mcts(
     malba: MalbaVerifier,
     problem: BenchmarkProblem,
     search_cfg: SearchConfig,
+    mc_prompt_lang: str = "en",
 ) -> Tuple[Optional[str], bool, Optional[str], int, int]:
-    """Runs 100% blind Rust MCTS + Malba-RL-v5 (`expected_answer=None`)."""
+    """Runs 100% blind Rust MCTS + Malba (`expected_answer=None`)."""
     question_prompt = problem.question
     if problem.answer_type == "mc":
-        question_prompt = (
-            f"{problem.question}\n\n"
-            "Escreva a letra da alternativa correta em <answer>LETRA</answer>."
-        )
+        question_prompt = f"{problem.question}\n\n{_MC_PROMPT_INSTRUCTIONS[mc_prompt_lang]}"
         verifier: Any = BlindMCVerifier(malba, problem.choices)
     else:
         verifier = malba
@@ -318,7 +331,11 @@ def evaluate_arm(
             if is_mcts:
                 assert solver is not None and malba_verifier is not None
                 pred, malba_ver, sol_text, n_tok, n_exp = run_blind_mcts(
-                    solver, malba_verifier, prob, search_cfg
+                    solver,
+                    malba_verifier,
+                    prob,
+                    search_cfg,
+                    mc_prompt_lang=args.mc_prompt_lang,
                 )
                 # Grade the blindly selected solution (or extracted prediction directly)
                 if sol_text is not None:
@@ -350,6 +367,7 @@ def evaluate_arm(
                     device=device,
                     max_new_tokens=max_toks,
                     use_gemma_step_prompt=is_gemma,
+                    mc_prompt_lang=args.mc_prompt_lang,
                 )
                 is_ok, ext_pred = grade_prediction(prob, resp)
                 rec = {
@@ -452,6 +470,8 @@ def main() -> None:
                     {
                         "arm": arm,
                         "checkpoint": str(args.checkpoint) if "rl" in arm else "",
+                        "malba_checkpoint": str(args.malba_checkpoint) if "mcts" in arm else "",
+                        "mc_prompt_lang": args.mc_prompt_lang,
                         "enem_min_year": args.enem_min_year,
                         "bluex_min_year": args.bluex_min_year,
                         "limit": str(args.limit),
