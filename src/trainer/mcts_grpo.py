@@ -25,6 +25,7 @@ from transformers.optimization import Adafactor
 
 from . import grpo_math
 from ..mcts.gemma_solver import GemmaPolicyValue, build_step_prompt
+from ..mcts.malba_verifier import _numbers_match, extract_claimed_answer
 from ..mcts.search import LeafVerifier, SearchConfig, run_mcts_search
 from ..mcts.visualize import (
     SerializedTree,
@@ -468,6 +469,43 @@ class MCTSGRPOTrainer:
         return metrics, serialized_trees
 
     @torch.no_grad()
+    def _evaluate_greedy_cot(
+        self, rows: List[Dict[str, Any]], max_new_tokens: int = 512
+    ) -> Tuple[float, float]:
+        """Single-pass greedy CoT accuracy (NO search) to track search-to-policy distillation."""
+        if not rows or not hasattr(self.policy, "backbone") or not hasattr(self.policy, "tokenizer"):
+            return 0.0, 0.0
+        tok = self.policy.tokenizer
+        backbone = self.policy.backbone
+        if not hasattr(backbone, "generate"):
+            return 0.0, 0.0
+
+        n_correct = 0
+        total_tokens = 0
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        for row in rows:
+            expected = row.get("expected_answer", row.get("numeric_answer"))
+            prompt = build_step_prompt(tok, [row["question"]])
+            inputs = tok(prompt, return_tensors="pt").to(self.device)
+            prompt_len = int(inputs["input_ids"].shape[1])
+            out = backbone.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=pad_id,
+                use_cache=True,
+                stop_strings=["</answer>"],
+                tokenizer=tok,
+            )
+            gen_ids = out[0, prompt_len:]
+            total_tokens += int(gen_ids.shape[0])
+            text = f"<step>{tok.decode(gen_ids, skip_special_tokens=True).strip()}"
+            claimed = extract_claimed_answer(text)
+            if _numbers_match(claimed, expected):
+                n_correct += 1
+        return n_correct / len(rows), total_tokens / len(rows)
+
+    @torch.no_grad()
     def evaluate(
         self, step_idx: int
     ) -> Tuple[Dict[str, float], List[SerializedTree]]:
@@ -515,12 +553,15 @@ class MCTSGRPOTrainer:
                 )
 
         n_total = len(rows)
+        val_cot_acc, val_cot_tok = self._evaluate_greedy_cot(rows)
         val_metrics = {
             "val_verified_rate": n_verified / n_total if n_total else 0.0,
             "val_raw_accuracy": (n_verified + n_partial) / n_total if n_total else 0.0,
             "val_unverified_correct_rate": n_partial / n_total if n_total else 0.0,
             "val_best_q_mean": sum(best_q_vals) / len(best_q_vals) if best_q_vals else 0.0,
             "val_rollout_tokens": float(val_rollout_tokens),
+            "val_cot_accuracy": val_cot_acc,
+            "val_cot_avg_tokens": val_cot_tok,
         }
         return val_metrics, sample_trees
 
@@ -630,6 +671,7 @@ class MCTSGRPOTrainer:
                     if val_metrics:
                         _logger.info(
                             f"  [eval step {done}] "
+                            f"val_cot_acc={val_metrics['val_cot_accuracy']:.2%} "
                             f"val_raw_acc={val_metrics['val_raw_accuracy']:.2%} "
                             f"val_verified_rate={val_metrics['val_verified_rate']:.2%} "
                             f"val_unverified_ok={val_metrics['val_unverified_correct_rate']:.2%} "
