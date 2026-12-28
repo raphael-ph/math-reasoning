@@ -227,10 +227,19 @@ class GemmaPolicyValue(nn.Module):
             use_cache=True,
         )
 
-        # Length-normalized log-prob per generated candidate for PUCT prior pi(a | s).
-        trans_scores = self.backbone.compute_transition_scores(
-            gen_out.sequences, gen_out.scores, normalize_logits=True
+        # Compute per-token transition log-probs one decode step at a time instead of stacking all
+        # `(T, B*K, 262k)` logits into a single ~2 GiB `log_softmax` tensor (125x less peak VRAM,
+        # mathematically identical to `compute_transition_scores(..., normalize_logits=True)`).
+        gen_tokens = gen_out.sequences[:, prompt_len:]
+        n_gen_steps = len(gen_out.scores)
+        trans_scores = torch.zeros(
+            (gen_tokens.shape[0], n_gen_steps), dtype=torch.float32, device=gen_tokens.device
         )
+        for t, step_logits in enumerate(gen_out.scores):
+            step_lp = F.log_softmax(step_logits.float(), dim=-1)
+            trans_scores[:, t] = step_lp.gather(1, gen_tokens[:, t : t + 1]).squeeze(1)
+            del step_lp
+        gen_out.scores = None
         eos_ids = set(
             self.tokenizer.eos_token_id
             if isinstance(self.tokenizer.eos_token_id, list)
