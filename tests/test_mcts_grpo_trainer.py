@@ -332,3 +332,60 @@ def test_per_sequence_grpo_accumulation_matches_batched_gradients():
     ):
         assert p_b.grad is not None and p_a.grad is not None, f"Missing grad on {name}"
         assert torch.allclose(p_b.grad, p_a.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch on {name}"
+
+
+def test_dynamic_target_groups_streaming_and_cosine_lr(tmp_path):
+    """DAPO-style `train_step_dynamic` must accumulate `target_groups` non-zero-variance
+    problems via streaming backward, update weights with momentum, and step cosine LR."""
+    torch.manual_seed(11)
+    policy = _TinyPolicyValue()
+    ref_backbone = copy.deepcopy(policy.backbone)
+
+    rows = [
+        {"id": f"p{i}", "question": f"What is 2 + 3? (#{i})", "expected_answer": 5.0}
+        for i in range(6)
+    ]
+    cfg = MCTSGRPOConfig(
+        output_dir=tmp_path / "dyn_run",
+        max_steps=4,
+        target_groups=2,
+        lr=1e-3,
+        beta1=0.9,
+        warmup_steps=2,
+        use_cosine_lr=True,
+        value_loss_coef=0.0,
+        logprob_chunk_size=16,
+        search=SearchConfig(
+            num_batches=4,
+            batch_size=2,
+            num_candidates=2,
+            max_depth=4,
+            grpo_mode="full_path",
+        ),
+    )
+    trainer = MCTSGRPOTrainer(
+        policy=policy,
+        ref_backbone=ref_backbone,
+        verifier=_ExactVerifier(),
+        config=cfg,
+        train_rows=rows,
+    )
+
+    idx = {"i": 0}
+
+    def _next_row():
+        r = rows[idx["i"] % len(rows)]
+        idx["i"] += 1
+        return r
+
+    lr_before = trainer.optimizer.param_groups[0]["lr"]
+    before_w = {k: v.detach().clone() for k, v in policy.backbone.state_dict().items()}
+    m0, _ = trainer.train_step_dynamic(0, _next_row)
+    lr_after = trainer.optimizer.param_groups[0]["lr"]
+
+    assert m0["n_grpo_groups"] == 2.0
+    assert m0["n_problems_tried"] >= 2.0
+    assert m0["total_trained_tokens"] > 0
+    assert abs(m0["mean_ratio"] - 1.0) < 1e-5
+    assert lr_after > lr_before  # warmup ramped step 0 -> step 1
+    assert any(not torch.equal(before_w[k], v) for k, v in policy.backbone.state_dict().items())

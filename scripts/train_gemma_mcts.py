@@ -43,11 +43,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--experiment-name", type=str, default="Gemma_Malba_MCTS_GRPO")
     parser.add_argument("--run-name", type=str, default=None)
 
-    parser.add_argument("--max-steps", type=int, default=500)
+    parser.add_argument("--max-steps", type=int, default=150)
     parser.add_argument("--problems-per-step", type=int, default=4)
+    parser.add_argument(
+        "--target-groups",
+        type=int,
+        default=32,
+        help="DAPO-style dynamic batching: accumulate this many non-zero-variance MCTS problems per optimizer step (0 disables and uses fixed --problems-per-step).",
+    )
     parser.add_argument("--num-inner-epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--value-lr", type=float, default=1e-4)
+    parser.add_argument("--beta1", type=float, default=0.9, help="First-moment momentum for Adafactor (0.0 disables).")
+    parser.add_argument("--warmup-steps", type=int, default=5)
+    parser.add_argument("--no-cosine-lr", action="store_true", help="Disable cosine LR decay (use constant --lr).")
     parser.add_argument("--kl-coef", type=float, default=0.02)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
     parser.add_argument("--value-loss-coef", type=float, default=0.0)
@@ -78,9 +87,9 @@ def parse_args() -> argparse.Namespace:
         help="GRPO group extraction: 'full_path' trains on all unique verified root-to-leaf MCTS paths; 'step_level' uses visited sibling steps.",
     )
 
-    parser.add_argument("--eval-interval", type=int, default=50)
+    parser.add_argument("--eval-interval", type=int, default=5)
     parser.add_argument("--eval-max-problems", type=int, default=64)
-    parser.add_argument("--save-interval", type=int, default=50)
+    parser.add_argument("--save-interval", type=int, default=25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-mlflow", action="store_true")
     parser.add_argument("--resume-from", type=Path, default=None, help="Checkpoint dir to resume policy weights from (ref_backbone stays base --model-id)")
@@ -146,9 +155,13 @@ def main() -> None:
         val_parquet=args.val_parquet,
         max_steps=args.max_steps,
         problems_per_step=args.problems_per_step,
+        target_groups=args.target_groups,
         num_inner_epochs=args.num_inner_epochs,
         lr=args.lr,
         value_lr=args.value_lr,
+        beta1=args.beta1 if args.beta1 > 0.0 else None,
+        warmup_steps=args.warmup_steps,
+        use_cosine_lr=not args.no_cosine_lr,
         kl_coef=args.kl_coef,
         clip_epsilon=args.clip_epsilon,
         value_loss_coef=args.value_loss_coef,
