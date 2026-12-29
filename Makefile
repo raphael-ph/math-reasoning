@@ -100,10 +100,20 @@ prepare-gemma-dataset:
 	uv run -m src.preprocessing.prepare_gemma_dataset
 
 # Examples:
-#   make train-gemma-mcts                                         # full 500-step run
-#   make train-gemma-mcts STEPS=2 PROBLEMS=2 EVAL_MAX=4 NO_MLFLOW=1 # quick GPU smoke test
+#   make train-gemma-mcts RUN=gemma_malba_v10_lr5e6 LR=5e-6          # full v10 run (32-group DAPO, pass@8 Malba-v6)
+#   make train-gemma-mcts STEPS=2 GROUPS=0 PROBLEMS=2 EVAL_MAX=4 NO_MLFLOW=1  # quick GPU smoke test
 train-gemma-mcts:
-	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run --no-sync -m scripts.train_gemma_mcts $(if $(STEPS),--max-steps $(STEPS),) $(if $(PROBLEMS),--problems-per-step $(PROBLEMS),) $(if $(EVAL_MAX),--eval-max-problems $(EVAL_MAX),) $(if $(RUN),--run-name $(RUN),) $(if $(NO_MLFLOW),--no-mlflow,)
+	PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True uv run --no-sync -m scripts.train_gemma_mcts \
+		$(if $(RUN),--run-name $(RUN),) \
+		$(if $(LR),--lr $(LR),) \
+		$(if $(STEPS),--max-steps $(STEPS),) \
+		$(if $(GROUPS),--target-groups $(GROUPS),) \
+		$(if $(PROBLEMS),--problems-per-step $(PROBLEMS),) \
+		$(if $(SAMPLES),--malba-samples $(SAMPLES),) \
+		$(if $(EVAL_INT),--eval-interval $(EVAL_INT),) \
+		$(if $(SAVE_INT),--save-interval $(SAVE_INT),) \
+		$(if $(EVAL_MAX),--eval-max-problems $(EVAL_MAX),) \
+		$(if $(NO_MLFLOW),--no-mlflow,)
 
 # --- Stage 2 Blind Benchmark Evaluation (GSM8K, MATH-500, ENEM, FUVEST, UNICAMP) ---
 # Examples:
